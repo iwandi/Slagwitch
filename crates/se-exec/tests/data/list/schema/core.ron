@@ -1,0 +1,13 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M4f list world: a variable-length buff list per instance (LookupN).
+Schema(
+    components: {
+        "Health": (fields: [ (name: "hp", ty: F32, default: 100.0) ]),
+        // u16 + f32 + f32: list payloads exercise the C-layout stores (stride 12)
+        "Buffs": (fields: [
+            (name: "kind", ty: U16),
+            (name: "t", ty: F32),
+            (name: "power", ty: F32, default: 2.0),
+        ]),
+    },
+)

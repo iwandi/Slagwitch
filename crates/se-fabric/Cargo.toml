@@ -1,0 +1,15 @@
+[package]
+name = "se-fabric"
+description = "Slang-Eng Data Fabric: pow2 block arena, buddy allocator, schema, streams, id pools (spec 01)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+# The core is #![no_std] and never uses `alloc`. `std` adds load-time helpers that may
+# allocate: the schema builder and snapshot-to-file convenience functions.
+std = []
+
+[dependencies]

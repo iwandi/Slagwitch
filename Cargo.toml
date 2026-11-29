@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/se-fabric", "crates/se-schema", "crates/se-slang", "crates/se-exec", "crates/se-host", "crates/se-render", "crates/se-physics"]
+# Spikes are standalone experiments with their own Cargo.lock; the toolchain build lives in third_party.
+exclude = ["spikes", "third_party"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+license = "UNLICENSED"
+
+[profile.release]
+debug = 1

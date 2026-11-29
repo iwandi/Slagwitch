@@ -1,0 +1,22 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M8a scene: the render components by convention (spec 07 §6.1), mirrored to the GPU.
+Schema(
+    components: {
+        "Transform": (
+            fields: [
+                (name: "pos", ty: F32x3),
+                (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),    // quaternion (x, y, z, w)
+                (name: "scale", ty: F32x3, default: [1.0, 1.0, 1.0]),
+            ],
+            gpu: Mirror,
+        ),
+        "Renderable": (
+            fields: [
+                (name: "mesh", ty: U32),                                     // index into the renderer's mesh table
+                (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+            ],
+            gpu: Mirror,
+        ),
+        "Spin": (fields: [ (name: "speed", ty: F32) ]),
+    },
+)

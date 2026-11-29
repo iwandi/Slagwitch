@@ -1,0 +1,15 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "unit": (
+        id_pool: (extent_pages: 4),
+        components: ["Health", "Buffs"],
+        storage: { "Buffs": LookupN() },
+    ),
+    // the whole list comes and goes
+    "tank": (
+        id_pool: (extent_pages: 2),
+        components: ["Health"],
+        optional: ["Buffs"],
+        storage: { "Buffs": LookupN() },
+    ),
+})

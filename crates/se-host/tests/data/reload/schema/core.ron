@@ -1,0 +1,11 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M5a reload fixture (version 1). Tests copy the project and edit it.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        "Health": (fields: [ (name: "hp", ty: F32, default: 100.0) ]),
+        "Wheels": (fields: [ (name: "angle", ty: F32) ]),
+        "Buffs": (fields: [ (name: "t", ty: F32) ]),
+    },
+)

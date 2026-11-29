@@ -1,0 +1,22 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "unit": (
+        id_pool: (name: "units", extent_pages: 16, reuse: Lowest),   // Lowest | Fifo | Never
+        components: ["Transform", "Velocity", "Health", "Alive", "Buff", "Inventory"],
+        default: Linear1(block_order: 16, layout: SoA),
+        storage: {
+            "Buff":      LookupN(),
+            "Inventory": LinearN(repeat: 8, counted: true),
+        },
+        adapt: (                    // occupancy-driven repatterning
+            to_lookup_below: 0.20,  // live/capacity
+            to_linear_above: 0.70,  // key-range density in lookup blocks
+            hold_frames: 120,
+        ),
+    ),
+    "boid": (
+        id_pool: (name: "boids"),
+        components: ["Transform", "Velocity", "Alive"],
+        default: Spatial(domain: "world", group: ["Transform", "Velocity"]),
+    ),
+})

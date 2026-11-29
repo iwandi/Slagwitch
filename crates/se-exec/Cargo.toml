@@ -1,0 +1,14 @@
+[package]
+name = "se-exec"
+description = "Slang-Eng execution (M2): segments over fabric blocks, batching, binding plans, dispatch of generated job entries (spec 02, 03)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }
+se-slang = { path = "../se-slang" }
+
+[dev-dependencies]
+se-schema = { path = "../se-schema" }

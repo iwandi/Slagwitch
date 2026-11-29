@@ -1,0 +1,20 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M4b Lookup<C> test world: hunters steer toward targets they hold by handle.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        "Health": (fields: [
+            (name: "hp", ty: F32, default: 100.0),
+            (name: "max", ty: F32, default: 100.0),
+        ]),
+        // InstanceRef fields default to the null handle
+        "Target": (fields: [ (name: "h", ty: InstanceRef) ]),
+        // mixed scalar widths: exercises the sub-word and 64-bit loaders of Lookup<C>
+        "Beacon": (fields: [
+            (name: "kind", ty: U16, default: 3),
+            (name: "weight", ty: F64, default: 0.75),
+            (name: "offset", ty: F32x3),
+        ]),
+    },
+)

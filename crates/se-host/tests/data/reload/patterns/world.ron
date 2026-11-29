@@ -1,0 +1,13 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "unit": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity", "Health", "Wheels"],
+        optional: ["Buffs"],
+        storage: { "Wheels": LinearN(repeat: 4), "Buffs": LookupN() },
+    ),
+    "rock": (
+        id_pool: (extent_pages: 2),
+        components: ["Transform"],
+    ),
+})

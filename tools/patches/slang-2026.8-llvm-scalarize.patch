@@ -1,0 +1,38 @@
+diff --git a/source/slang-llvm/slang-llvm-builder.cpp b/source/slang-llvm/slang-llvm-builder.cpp
+index ce4af55..1efffd3 100644
+--- a/source/slang-llvm/slang-llvm-builder.cpp
++++ b/source/slang-llvm/slang-llvm-builder.cpp
+@@ -20,6 +20,9 @@
+ #include "llvm/Linker/Linker.h"
+ #include "llvm/MC/TargetRegistry.h"
+ #include "llvm/Passes/PassBuilder.h"
++#include "llvm/Transforms/Scalar/Scalarizer.h"
++
++#include <cstdlib>
+ #include "llvm/Support/TargetSelect.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Target/TargetMachine.h"
+@@ -688,6 +691,23 @@ void LLVMBuilder::optimize()
+         break;
+     }
+ 
++    // Slang-Eng experiment (spike S4b): Slang emits native LLVM vector types for
++    // float3/float4. LLVM's loop vectorizer does not widen loops that already contain
++    // vector instructions, so per-slot vector math is never vectorized across slots.
++    // Scalarizing first lets LoopVectorize/SLP re-vectorize across iterations.
++    // Opt-in via SLANG_LLVM_SCALARIZE=1 so both variants can be measured.
++    if (const char* scalarize = std::getenv("SLANG_LLVM_SCALARIZE");
++        scalarize && scalarize[0] == '1' && llvmLevel != llvm::OptimizationLevel::O0)
++    {
++        llvm::ScalarizerPassOptions scalarizerOptions;
++        scalarizerOptions.ScalarizeLoadStore = true;
++        llvm::FunctionPassManager prePasses;
++        prePasses.addPass(llvm::ScalarizerPass(scalarizerOptions));
++        llvm::ModulePassManager preModule;
++        preModule.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(prePasses)));
++        preModule.run(*llvmModule, moduleAnalysisManager);
++    }
++
+     // Run the actual optimizations.
+     llvm::ModulePassManager modulePassManager =
+         passBuilder.buildPerModuleDefaultPipeline(llvmLevel);

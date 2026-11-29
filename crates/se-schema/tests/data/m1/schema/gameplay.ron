@@ -1,0 +1,15 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(
+    components: {
+        "Health": (
+            fields: [
+                (name: "hp",  ty: F32, default: 100.0),
+                (name: "max", ty: F32, default: 100, migrate: Cast),   // integer literal for an F32 field
+            ],
+        ),
+        "Team": (fields: [ (name: "id", ty: U16, default: 3), (name: "flags", ty: Array(U8, 4), default: [1, 2, 3, 4]) ]),
+    },
+    events: {   // earlier name of `commands`, still accepted
+        "Damage": (fields: [ (name: "target", ty: InstanceRef), (name: "amount", ty: F32) ]),
+    },
+)

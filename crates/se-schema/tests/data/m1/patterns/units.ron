@@ -1,0 +1,13 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "unit": (
+        id_pool: (name: "units", extent_pages: 16),
+        components: ["Transform", "Velocity", "Health", "Team", "Alive"],
+        default: Linear1(block_order: 16),
+    ),
+    "bullet": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity"],
+        default: Linear1(block_order: 13),
+    ),
+})

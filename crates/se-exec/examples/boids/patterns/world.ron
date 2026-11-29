@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "boid": (
+        id_pool: (extent_pages: 64),
+        components: ["Transform", "Velocity"],
+        default: Spatial(domain: "world", group: ["Transform", "Velocity"]),
+    ),
+})

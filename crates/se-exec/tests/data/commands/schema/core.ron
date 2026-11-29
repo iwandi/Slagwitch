@@ -1,0 +1,28 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M4c commands test world: shooters record keyed Hit commands, targets consume them in an Commands.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Health": (fields: [
+            (name: "hp", ty: F32, default: 100.0),
+            (name: "max", ty: F32, default: 100.0),
+        ]),
+        "Target": (fields: [ (name: "h", ty: InstanceRef) ]),
+        "Weapon": (fields: [ (name: "damage", ty: F32, default: 5.0) ]),
+    },
+    commands: {
+        // keyed by `target`: delivered to the target's Commands<Hit> jobs. Field order exercises
+        // C-layout padding (f32, then u64 at 8, u32, then f64 at 24: stride 32).
+        "Hit": (
+            fields: [
+                (name: "amount", ty: F32),
+                (name: "target", ty: InstanceRef),
+                (name: "source", ty: U32),
+                (name: "scale", ty: F64),
+            ],
+            key: "target",
+        ),
+        // unkeyed: read by the host after the frame
+        "Kill": (fields: [ (name: "victim", ty: U32), (name: "frame", ty: U32) ]),
+    },
+)

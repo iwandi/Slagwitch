@@ -1,0 +1,19 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "dynamic": (
+        id_pool: (extent_pages: 64),
+        components: ["Transform", "Renderable", "Body", "Mass", "Collider", "Contacts", "JointEdges", "Rest"],
+        optional: ["Sleeping", "Hull"],
+        default: Spatial(domain: "physics", group: ["Transform", "Collider"]),
+        storage: { "Contacts": LookupN(), "JointEdges": LookupN(), "Sleeping": Linear1(), "Hull": Lookup1() },
+    ),
+    "static": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Renderable", "Collider", "Contacts", "JointEdges"],
+        optional: ["Hull"],
+        default: Spatial(domain: "static", group: ["Transform", "Collider"]),
+        storage: { "Contacts": LookupN(), "JointEdges": LookupN(), "Hull": Lookup1() },
+    ),
+    "probe": (components: ["Transform", "Probe"]),
+    "character": (components: ["Transform", "Renderable", "Character"]),
+})

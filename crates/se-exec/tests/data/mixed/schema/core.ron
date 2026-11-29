@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M4a mixed-format test world: LF1 and Lookup1 columns, required and optional components.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        "Health": (fields: [
+            (name: "hp", ty: F32, default: 100.0),
+            (name: "max", ty: F32, default: 100.0),
+        ]),
+        "OnFire": (fields: [
+            (name: "burn", ty: F32, default: 0.5),
+            (name: "ticks", ty: U32),
+        ]),
+        "Stunned": (fields: [ (name: "t", ty: F32, default: 1.0) ]),
+        "Alive": (fields: []),
+    },
+)

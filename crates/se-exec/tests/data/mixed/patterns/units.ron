@@ -1,0 +1,17 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // Health and the optional OnFire live in Lookup1 blocks, Stunned (optional) in LF1.
+    "unit": (
+        id_pool: (extent_pages: 8),
+        components: ["Transform", "Velocity", "Health", "Alive"],
+        optional: ["OnFire", "Stunned"],
+        storage: { "Health": Lookup1(), "OnFire": Lookup1() },
+    ),
+    // Everything Lookup1 except Velocity: integrate runs Indexed over a mixed pair.
+    "rock": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity"],
+        default: Lookup1(),
+        storage: { "Velocity": Linear1() },
+    ),
+})

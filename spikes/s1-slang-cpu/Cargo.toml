@@ -1,0 +1,12 @@
+[package]
+name = "s1-slang-cpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike S1: call Slang CPU compute kernels from Rust over fabric-style memory"
+
+# Deliberately zero dependencies: Win32 calls are declared by hand.
+
+[profile.release]
+opt-level = 3
+debug = 1

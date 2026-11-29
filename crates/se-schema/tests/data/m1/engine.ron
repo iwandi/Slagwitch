@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Engine(
+    fabric: (
+        arena_reserve: "1GiB",
+        min_order: 12,
+        max_order: 22,
+    ),
+)

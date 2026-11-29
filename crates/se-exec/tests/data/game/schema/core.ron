@@ -1,0 +1,17 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(
+    components: {
+        "Transform": (fields: [
+            (name: "pos", ty: F32x3),
+            (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+        ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        "Health": (fields: [
+            (name: "hp", ty: F32, default: 100.0),
+            (name: "max", ty: F32, default: 100.0),
+        ]),
+        "Age": (fields: [ (name: "ticks", ty: U32) ]),
+        "Alive": (fields: []),
+        "Frozen": (fields: []),
+    },
+)

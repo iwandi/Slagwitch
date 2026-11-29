@@ -1,0 +1,12 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Pipeline(
+    phases: ["broad", "pairs", "narrow", "substep", "finish", "islands", "sleep", "probe"],
+    repeat: { "substep": 4, "islands": 8 },
+    // physics runs on the world clock (spec 09 §3): bullet time slows it, pausing skips it; the
+    // probe phase (rays, characters) stays on game time
+    phase_clocks: {
+        "broad": "world", "pairs": "world", "narrow": "world", "substep": "world",
+        "finish": "world", "islands": "world", "sleep": "world",
+    },
+    ambiguity: Error,
+)

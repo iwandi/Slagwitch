@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "joint": (id_pool: (extent_pages: 4), components: ["JointPair", "Joint", "JointSolve"]),
+    "contact": (id_pool: (extent_pages: 16), components: ["ContactPair", "Manifold"], optional: ["Dormant"], storage: { "Dormant": Linear1() }),
+})

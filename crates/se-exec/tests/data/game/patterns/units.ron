@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "unit":   (components: ["Transform", "Velocity", "Health", "Age", "Alive"]),
+    "statue": (components: ["Transform", "Velocity", "Health", "Age", "Alive", "Frozen"]),
+    // large extents + blocks: long segments for the 1M benchmark
+    "crowd":  (id_pool: (extent_pages: 64), components: ["Transform", "Velocity", "Health", "Age", "Alive"], default: Linear1(block_order: 18)),
+    "bullet": (id_pool: (extent_pages: 4), components: ["Transform", "Velocity"], default: Linear1(block_order: 13)),
+})

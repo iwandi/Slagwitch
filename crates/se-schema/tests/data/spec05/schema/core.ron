@@ -1,0 +1,66 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(
+    components: {
+        "Transform": (
+            fields: [
+                (name: "pos", ty: F32x3),
+                (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+            ],
+            aliases: ["Xform"],     // earlier names, used for reload diffs
+        ),
+        "Velocity": (
+            fields: [ (name: "linear", ty: F32x3) ],
+        ),
+        "Health": (
+            fields: [
+                (name: "hp",  ty: F32, default: 100.0),
+                (name: "max", ty: F32, default: 100.0, migrate: Cast),   // reload rule
+            ],
+        ),
+        "Alive": (fields: []),      // tag component
+        "Frozen": (fields: []),
+        "Buff": (
+            fields: [
+                (name: "kind",  ty: U16),
+                (name: "ticks", ty: U16),
+                (name: "value", ty: F32),
+            ],
+        ),
+        "Inventory": (
+            fields: [ (name: "item", ty: U32), (name: "qty", ty: U16) ],
+            split: Field,           // Component (default) | Field — see 01 §8.3
+        ),
+        "UiRect": (                 // key field of the "ui" spatial domain below
+            fields: [ (name: "origin", ty: F32x2), (name: "size", ty: F32x2) ],
+        ),
+    },
+
+    commands: {
+        "Damage": (
+            fields: [
+                (name: "target", ty: InstanceRef),
+                (name: "amount", ty: F32),
+            ],
+            lifetime: 1,            // frames
+        ),
+    },
+
+    spatial: {
+        "world": (
+            dims: 3,
+            bounds: (min: (-4096.0, -512.0, -4096.0), max: (4096.0, 512.0, 4096.0)),
+            cell_size: 16,          // finest cell, power of two
+            key: "Transform.pos",
+            split_at: 1024,         // slots per cell before split
+            merge_threshold: 0.25,
+        ),
+        "ui": (
+            dims: 2,
+            bounds: (min: (0.0, 0.0), max: (4096.0, 4096.0)),
+            cell_size: 32,
+            key: "UiRect.origin",
+            split_at: 256,
+            merge_threshold: 0.25,
+        ),
+    },
+)

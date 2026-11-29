@@ -1,0 +1,16 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "unit": (
+        id_pool: (extent_pages: 4),
+        components: ["Health", "Checks"],
+        optional: ["Burning", "Shield"],
+        storage: { "Burning": Lookup1() },
+    ),
+    // everything Lookup1: the detector runs Indexed over tanks
+    "tank": (
+        id_pool: (extent_pages: 4),
+        components: ["Health", "Checks"],
+        optional: ["Burning", "Shield"],
+        default: Lookup1(),
+    ),
+})

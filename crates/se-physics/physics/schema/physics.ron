@@ -1,0 +1,177 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Physics module (spec 08, P1): rigid bodies, colliders and contacts as fabric components.
+// Projects add it with `modules: ["<path>/physics"]` in engine.ron and define Transform (shared
+// with rendering), their body patterns and a spatial domain "physics" keyed by Transform.pos.
+Schema(
+    components: {
+        // Solver state (box3d b3BodyState): written by colored contact jobs through RWLookup, so
+        // 32-bit fields only. One 64-byte block per body (like box3d): bodies written by different
+        // threads never share a cache line. Rows: (v, -) (w, -) (dp, -) dq, where dp / dq are the
+        // position and rotation change since the step started.
+        "Body": (
+            fields: [
+                (name: "state", ty: F32x4x4, default: [0.0, 0.0, 0.0, 0.0,  0.0, 0.0, 0.0, 0.0,  0.0, 0.0, 0.0, 0.0,  0.0, 0.0, 0.0, 1.0]),
+            ],
+        ),
+        "Mass": (
+            fields: [
+                (name: "inv_mass", ty: F32),
+                (name: "inv_inertia", ty: F32x3),          // local, principal axes
+                (name: "inv_inertia_world", ty: F32x3x3),  // rows; updated at the end of each step
+                (name: "gravity_scale", ty: F32, default: 1.0),
+                (name: "damping", ty: F32x2),              // linear, angular
+            ],
+        ),
+        "Collider": (
+            fields: [
+                (name: "shape", ty: U32),                  // 0 sphere, 1 box
+                (name: "extent", ty: F32x3),               // box half extents; sphere: radius in x
+                (name: "radius", ty: F32),                 // bounding sphere (broadphase)
+                (name: "friction", ty: F32, default: 0.6),
+                (name: "restitution", ty: F32),
+                (name: "group", ty: U32),                  // bodies of one non-zero group never collide (ragdolls)
+            ],
+        ),
+        // Per body: the bodies it is joined to (LookupN list, written by the host with the joint).
+        // Joined bodies do not collide (box3d's default).
+        "JointEdges": (fields: [ (name: "other", ty: InstanceRef) ]),
+        // Convex hull (P3e, Collider.shape 3): up to 32 points in the body frame (center of mass,
+        // principal axes), four per block (rows xyz_), and the radius of the largest sphere at the
+        // center inside it (CCD core). Optional on body patterns; Collider.extent holds the largest
+        // |coordinate| per axis.
+        "Hull": (
+            fields: [
+                (name: "count", ty: U32),
+                (name: "inner", ty: F32),
+                (name: "p0", ty: F32x4x4),
+                (name: "p1", ty: F32x4x4),
+                (name: "p2", ty: F32x4x4),
+                (name: "p3", ty: F32x4x4),
+                (name: "p4", ty: F32x4x4),
+                (name: "p5", ty: F32x4x4),
+                (name: "p6", ty: F32x4x4),
+                (name: "p7", ty: F32x4x4),
+            ],
+        ),
+        // Joints (P3a): a joint instance connects bodies a and b (b may be static).
+        "JointPair": (fields: [ (name: "a", ty: InstanceRef), (name: "b", ty: InstanceRef) ]),
+        // Definition: kind 0 spherical, 1 revolute, 2 weld, 3 distance, 4 prismatic, 5 wheel. Frames
+        // are local to the bodies (origin = center of mass); the revolute axis and the cone axis are
+        // frame A's z, the twist axis frame B's z. Prismatic: slides along frame A's x. Wheel (P3c):
+        // suspension along frame A's x, spin about frame B's z, steering about frame A's x.
+        // flags: 1 limit, 2 motor, 4 spring, 8 cone limit, 16 twist limit, 32 steering, 64 steering limit.
+        "Joint": (
+            fields: [
+                (name: "kind", ty: U32),
+                (name: "flags", ty: U32),
+                (name: "frame_a_pos", ty: F32x3),
+                (name: "frame_a_rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+                (name: "frame_b_pos", ty: F32x3),
+                (name: "frame_b_rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+                (name: "lower", ty: F32),                  // revolute angle / twist (rad), prismatic / suspension (m)
+                (name: "upper", ty: F32),
+                (name: "cone", ty: F32),                   // cone half angle (rad)
+                (name: "motor_speed", ty: F32),            // rad/s (revolute, wheel spin), m/s (distance, prismatic)
+                (name: "max_motor", ty: F32),              // N m / N
+                (name: "hertz", ty: F32),                  // spring
+                (name: "damping", ty: F32),
+                (name: "target", ty: F32),                 // spring target: angle (revolute), translation (prismatic, wheel)
+                (name: "rest_length", ty: F32),            // distance: spring length
+                (name: "min_length", ty: F32),             // distance: limits (equal: a rod)
+                (name: "max_length", ty: F32),
+                (name: "steer_angle", ty: F32),            // wheel: steering target (rad), game input
+                (name: "steer_hertz", ty: F32),
+                (name: "steer_damping", ty: F32),
+                (name: "max_steer", ty: F32),              // N m
+                (name: "steer_lower", ty: F32),
+                (name: "steer_upper", ty: F32),
+            ],
+        ),
+        // Prepared constraint and accumulated impulses (box3d joint sims), written by joint_prepare.
+        "JointSolve": (
+            fields: [
+                (name: "inactive", ty: U32),
+                (name: "ref_a", ty: U32x3),
+                (name: "ref_b", ty: U32x3),
+                (name: "inv_mass_a", ty: F32),
+                (name: "inv_mass_b", ty: F32),
+                (name: "inv_ia", ty: F32x3x3),
+                (name: "inv_ib", ty: F32x3x3),
+                (name: "fa_p", ty: F32x3),                 // frames with world rotation, relative to the centers
+                (name: "fa_q", ty: F32x4),
+                (name: "fb_p", ty: F32x3),
+                (name: "fb_q", ty: F32x4),
+                (name: "delta_center", ty: F32x3),
+                (name: "axis", ty: F32x3),                 // revolute axis, distance axis or swing axis
+                (name: "axial_mass", ty: F32),
+                (name: "perp_x", ty: F32x3),
+                (name: "perp_y", ty: F32x3),
+                (name: "twist_jac", ty: F32x3),
+                (name: "twist_mass", ty: F32),
+                (name: "rot_mass", ty: F32x3x3),
+                (name: "linear_impulse", ty: F32x3),
+                (name: "perp_impulse", ty: F32x2),
+                (name: "angular_impulse", ty: F32x3),
+                (name: "spring_impulse", ty: F32),
+                (name: "motor_impulse", ty: F32),
+                (name: "lower_impulse", ty: F32),
+                (name: "upper_impulse", ty: F32),
+                (name: "swing_impulse", ty: F32),
+                (name: "line_impulse", ty: F32x2),         // prismatic, wheel: point-to-line
+                (name: "steer_impulse", ty: F32x3),        // wheel: steering spring, lower, upper
+            ],
+        ),
+        // Sleep (P2): time the body has been slow, the island's minimum of it (propagated over
+        // touching contacts), and whether it sleeps. Dynamic bodies only.
+        "Rest": (fields: [ (name: "timer", ty: F32), (name: "island", ty: F32), (name: "asleep", ty: U32) ]),
+        // Tag of sleeping bodies (optional component): body jobs skip them with [Without].
+        "Sleeping": (fields: []),
+        // Tag of contacts without an awake body: the solver skips them (box3d's sleeping solver sets).
+        "Dormant": (fields: []),
+        // Per body: the contacts it owns (LookupN list), to find existing pairs.
+        "Contacts": (fields: [ (name: "other", ty: InstanceRef), (name: "contact", ty: InstanceRef) ]),
+        // A contact's bodies: a owns it (smaller bounding radius, then lower id).
+        "ContactPair": (fields: [ (name: "a", ty: InstanceRef), (name: "b", ty: InstanceRef), (name: "fresh", ty: U32) ]),
+        // Manifold and solver constraint (box3d b3ManifoldConstraint), up to 4 points, packed into
+        // 64-byte blocks (one cache line per element, spec 08 PQ6): the substep jobs read k0..k4
+        // and update state. Rows of 4 floats (F32x4x4 = float4x4 in Slang):
+        //   k0: (normal, points as bits) (tangent1, friction) (center_a, twist_mass) (center_b, inv_mass_a)
+        //   k1: (inv_mass_b, ia xx yy zz) (ia xy xz yz, ib xx) (ib yy zz xy xz) (ib yz, tangent_mass 11 22 12)
+        //   k2: (ref_a xyz, ref_b x) (ref_b yz, inactive, -) base_sep[4] normal_mass[4]   (refs, flag as bits)
+        //   k3: (ra_i, lever_i) per point        k4: (rb_i, normal velocity_i) per point
+        //   state: normal_impulse[4] (friction_impulse, twist_impulse, -) total_normal_impulse[4] restitution_impulse[4]
+        "Manifold": (
+            fields: [
+                (name: "k0", ty: F32x4x4),
+                (name: "k1", ty: F32x4x4),
+                (name: "k2", ty: F32x4x4),
+                (name: "k3", ty: F32x4x4),
+                (name: "k4", ty: F32x4x4),
+                (name: "state", ty: F32x4x4),
+                (name: "local_a", ty: Array(F32, 12)),     // anchors in a's frame: matching across steps
+                (name: "restitution", ty: F32),
+            ],
+        ),
+    },
+    // Broadphase domains (P3b): dynamic bodies in a fine grid, static bodies of any size in a coarse
+    // one (like Jolt's static / dynamic broadphase layers). Statics query the dynamic grid for
+    // pairs; ray casts query both. Sparse grids: the bounds only limit where bodies are indexed.
+    spatial: {
+        "physics": (
+            dims: 3,
+            bounds: (min: (-1024.0, -64.0, -1024.0), max: (1024.0, 448.0, 1024.0)),
+            cell_size: 2,
+            key: "Transform.pos",
+        ),
+        "static": (
+            dims: 3,
+            bounds: (min: (-1024.0, -64.0, -1024.0), max: (1024.0, 448.0, 1024.0)),
+            cell_size: 32,
+            key: "Transform.pos",
+        ),
+    },
+    commands: {
+        // Broadphase pair, delivered to its owner (the body that will own the contact).
+        "Pair": (fields: [ (name: "owner", ty: InstanceRef), (name: "other", ty: InstanceRef) ], key: "owner"),
+    },
+)

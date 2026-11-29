@@ -1,0 +1,13 @@
+[package]
+name = "s4-perf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike S4: Slang CPU kernel throughput vs equivalent Rust loops"
+
+# Deliberately zero dependencies.
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1

@@ -1,0 +1,17 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "shooter": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Weapon", "Target"],
+    ),
+    "dummy": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Health"],
+    ),
+    // Health in Lookup1 blocks: the queue items resolve through key cursors
+    "tank": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Health"],
+        storage: { "Health": Lookup1() },
+    ),
+})

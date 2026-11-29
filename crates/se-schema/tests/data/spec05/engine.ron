@@ -1,0 +1,26 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Engine(
+    fabric: (
+        arena_reserve: "16GiB",
+        min_order: 12,              // 4 KiB
+        max_order: 22,              // 4 MiB
+        id_page_bits: 8,            // 256 ids per page
+        decommit: Lazy,             // Lazy | Eager | Never
+        large_pages: false,
+        repattern_budget_us: 500,
+    ),
+    threads: (
+        reserve: 1,                 // cores left to the OS / main
+        pin: true,
+    ),
+    slang: (
+        dev_backend: Jit,           // Jit (slang-llvm) | Aot
+        ship_backend: Aot,
+    ),
+    debug: (
+        sanitizer: true,
+        bounds_checks: true,
+        count_allocations: true,
+        nan_check: false,
+    ),
+)

@@ -1,0 +1,12 @@
+[package]
+name = "s2-reflection"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike S2: job metadata and access sets from Slang reflection; Direct/Masked/Indexed specializations"
+
+# Deliberately zero dependencies (own JSON reader, hand-declared Win32).
+
+[profile.release]
+opt-level = 3
+debug = 1

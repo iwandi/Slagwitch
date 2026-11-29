@@ -1,0 +1,17 @@
+[package]
+name = "se-render"
+description = "Slang-Eng GPU-resident rendering (spec 07, M8a): Vulkan via ash, fabric mirror, GPU-driven meshlet draw"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# Thin Vulkan binding (D13/07 §2). `linked` links vulkan-1.lib from the Vulkan SDK, no other crates.
+ash = { version = "=0.38.0", default-features = false, features = ["linked", "debug", "std"] }
+se-fabric = { path = "../se-fabric" }
+se-slang = { path = "../se-slang" }
+se-exec = { path = "../se-exec" }
+
+[dev-dependencies]
+se-schema = { path = "../se-schema" }

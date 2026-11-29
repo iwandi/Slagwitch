@@ -1,0 +1,128 @@
+﻿Spike S4 — Slang CPU throughput
+  slangc: L:\github\Slang-Eng\spikes\s4-perf\..\..\third_party/slang-src-2026.8/bin/slangc.exe
+  build dir: L:\github\Slang-Eng\spikes\s4-perf\target\release\build\s4-perf/1cd5afc5e3189a85\out
+  logical CPUs: 32
+
+[1] Correctness vs Rust base (max rel err, bit-exact?)
+    A   AoS per-thread, buffers (spec model)      0.0e0 =       0.0e0 =      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~   
+    G   AoS per-thread, pointers                  0.0e0 =       0.0e0 =      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~   
+    B   AoS loop, buffers                         0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    C   AoS loop, buffer locals                   0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    E   AoS loop, pointer locals                  0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    H   AoS loop in fn body, buffers              0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    D   SoA per-thread, buffers                   0.0e0 =       0.0e0 =      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~      6.3e-2 ~   
+    D2  SoA loop, buffer locals                   0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    F   SoA loop, pointer locals                  0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    I   SoA loop in fn body, buffers              0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    K   ENGINE lanes view, struct args            0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    K2  ENGINE lanes view, flattened args         0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    L   ENGINE value fn, SoA lanes                0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    L2  ENGINE value fn, AoS float3               0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =       0.0e0 =   
+    (= bit-exact, ~ within tolerance; columns: msvc, msvc_avx2, llvm, llvm_avx2, llvm_sc, llvm_sc_avx2, llvm_sc_avx512)
+
+[2] Single thread, L2 32K slots — ns/slot (% of Rust, same layout + ISA)
+                                                            msvc         msvc_avx2              llvm         llvm_avx2           llvm_sc      llvm_sc_avx2    llvm_sc_avx512
+    R   Rust Aos loop                                      0.578             0.090             0.578             0.090             0.578             0.090             0.094
+    R   Rust Soa loop                                      0.187             0.161             0.187             0.161             0.187             0.161             0.118
+    A   AoS per-thread, buffers (spec model)         0.895 (65%)       0.893 (10%)   0.000 (722669%)   0.000 (120213%)   0.000 (770847%)   0.000 (120213%)   0.000 (125873%)
+    G   AoS per-thread, pointers                     0.894 (65%)       0.895 (10%)   0.000 (770847%)   0.000 (120213%)   0.000 (770847%)   0.000 (120213%)   0.000 (125873%)
+    B   AoS loop, buffers                            0.894 (65%)       0.893 (10%)      0.519 (111%)       0.467 (19%)      0.187 (310%)       0.092 (98%)      0.092 (103%)
+    C   AoS loop, buffer locals                      0.792 (73%)       0.792 (11%)      0.516 (112%)       0.466 (19%)      0.166 (349%)       0.091 (99%)      0.092 (103%)
+    E   AoS loop, pointer locals                     0.799 (72%)       0.798 (11%)      0.515 (112%)       0.467 (19%)      0.164 (352%)       0.091 (99%)      0.092 (103%)
+    H   AoS loop in fn body, buffers                 0.646 (90%)       0.647 (14%)      0.518 (112%)       0.466 (19%)      0.164 (353%)      0.091 (100%)       0.095 (99%)
+    D   SoA per-thread, buffers                      1.169 (16%)       1.179 (14%)   0.000 (197247%)   0.000 (169705%)   0.000 (197247%)   0.000 (169705%)   0.000 (124079%)
+    D2  SoA loop, buffer locals                     0.188 (100%)       0.188 (86%)      0.180 (104%)      0.162 (100%)      0.187 (100%)       0.162 (99%)       0.119 (99%)
+    F   SoA loop, pointer locals                     0.917 (20%)       0.915 (18%)      0.188 (100%)       0.171 (94%)       0.191 (98%)       0.173 (93%)       0.130 (91%)
+    I   SoA loop in fn body, buffers                 0.192 (98%)       0.191 (85%)      0.188 (100%)       0.170 (95%)       0.189 (99%)       0.172 (94%)       0.126 (94%)
+    K   ENGINE lanes view, struct args               0.697 (27%)       0.694 (23%)       0.777 (24%)       0.692 (23%)      0.186 (101%)      0.152 (106%)      0.117 (100%)
+    K2  ENGINE lanes view, flattened args            0.690 (27%)       0.693 (23%)       0.811 (23%)       0.691 (23%)      0.188 (100%)      0.159 (102%)       0.123 (96%)
+    L   ENGINE value fn, SoA lanes                   0.721 (26%)       0.699 (23%)       0.716 (26%)       0.703 (23%)       0.196 (96%)      0.155 (104%)       0.121 (97%)
+    L2  ENGINE value fn, AoS float3                  0.677 (85%)       0.669 (13%)      0.553 (105%)       0.484 (19%)      0.174 (332%)       0.117 (77%)       0.117 (80%)
+
+[3] Single thread, L3 1M slots — ns/slot (% of Rust, same layout + ISA)
+                                                            msvc         msvc_avx2              llvm         llvm_avx2           llvm_sc      llvm_sc_avx2    llvm_sc_avx512
+    R   Rust Aos loop                                      0.647             0.163             0.647             0.163             0.647             0.163             0.162
+    R   Rust Soa loop                                      0.242             0.168             0.242             0.168             0.242             0.168             0.165
+    A   AoS per-thread, buffers (spec model)         0.932 (69%)       0.932 (17%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)  0.000 (3239800%)      0.000 (inf%)
+    G   AoS per-thread, pointers                     0.934 (69%)       0.933 (17%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)  0.000 (3231200%)
+    B   AoS loop, buffers                            0.948 (68%)       0.958 (17%)      0.567 (114%)       0.502 (32%)      0.211 (307%)       0.165 (99%)      0.162 (100%)
+    C   AoS loop, buffer locals                      0.821 (79%)       0.822 (20%)      0.545 (119%)       0.495 (33%)      0.221 (293%)       0.167 (97%)       0.164 (99%)
+    E   AoS loop, pointer locals                     0.864 (75%)       0.858 (19%)      0.558 (116%)       0.502 (32%)      0.194 (333%)       0.166 (98%)       0.166 (98%)
+    H   AoS loop in fn body, buffers                 0.688 (94%)       0.683 (24%)      0.557 (116%)       0.504 (32%)      0.188 (344%)      0.163 (100%)       0.169 (96%)
+    D   SoA per-thread, buffers                      1.352 (18%)       1.346 (12%)  0.000 (4821900%)      0.000 (inf%)  0.000 (4821900%)      0.000 (inf%)  0.000 (3290900%)
+    D2  SoA loop, buffer locals                     0.214 (113%)       0.210 (80%)      0.227 (107%)       0.245 (69%)      0.228 (106%)      0.168 (100%)      0.161 (102%)
+    F   SoA loop, pointer locals                     1.005 (24%)       1.008 (17%)      0.224 (108%)       0.169 (99%)      0.221 (110%)      0.168 (100%)      0.161 (102%)
+    I   SoA loop in fn body, buffers                0.200 (121%)       0.199 (84%)      0.219 (110%)      0.165 (101%)      0.224 (108%)      0.168 (100%)       0.169 (98%)
+    K   ENGINE lanes view, struct args               0.705 (34%)       0.706 (24%)       0.821 (29%)       0.696 (24%)      0.196 (124%)       0.169 (99%)       0.166 (99%)
+    K2  ENGINE lanes view, flattened args            0.684 (35%)       0.700 (24%)       0.798 (30%)       0.691 (24%)      0.196 (123%)       0.170 (99%)       0.167 (99%)
+    L   ENGINE value fn, SoA lanes                   0.692 (35%)       0.693 (24%)       0.711 (34%)       0.705 (24%)      0.227 (107%)       0.177 (95%)       0.171 (97%)
+    L2  ENGINE value fn, AoS float3                  0.735 (88%)       0.742 (22%)      0.585 (111%)       0.515 (32%)      0.190 (340%)      0.163 (100%)      0.163 (100%)
+
+[4] Single thread, DRAM 16M slots — ns/slot (% of Rust, same layout + ISA)
+                                                            msvc         msvc_avx2              llvm         llvm_avx2           llvm_sc      llvm_sc_avx2    llvm_sc_avx512
+    R   Rust Aos loop                                      0.667             0.503             0.667             0.503             0.667             0.503             0.495
+    R   Rust Soa loop                                      0.563             0.543             0.563             0.543             0.563             0.543             0.560
+    A   AoS per-thread, buffers (spec model)         0.978 (68%)       0.954 (53%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)
+    G   AoS per-thread, pointers                     0.955 (70%)       0.948 (53%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)
+    B   AoS loop, buffers                            0.947 (70%)       0.957 (53%)      0.601 (111%)       0.560 (90%)      0.500 (133%)      0.497 (101%)       0.499 (99%)
+    C   AoS loop, buffer locals                      0.873 (76%)       0.888 (57%)      0.650 (103%)       0.587 (86%)      0.510 (131%)       0.507 (99%)      0.478 (104%)
+    E   AoS loop, pointer locals                     0.853 (78%)       0.854 (59%)      0.610 (109%)       0.567 (89%)      0.486 (137%)      0.473 (106%)      0.477 (104%)
+    H   AoS loop in fn body, buffers                 0.723 (92%)       0.715 (70%)      0.613 (109%)       0.578 (87%)      0.483 (138%)      0.472 (107%)      0.479 (103%)
+    D   SoA per-thread, buffers                      1.285 (44%)       1.262 (43%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)      0.000 (inf%)
+    D2  SoA loop, buffer locals                     0.555 (101%)       0.554 (98%)      0.550 (102%)       0.558 (97%)      0.558 (101%)      0.537 (101%)      0.517 (108%)
+    F   SoA loop, pointer locals                     0.975 (58%)       0.975 (56%)      0.547 (103%)      0.522 (104%)      0.541 (104%)      0.521 (104%)      0.510 (110%)
+    I   SoA loop in fn body, buffers                 0.567 (99%)       0.563 (97%)      0.552 (102%)      0.525 (103%)      0.548 (103%)      0.512 (106%)      0.522 (107%)
+    K   ENGINE lanes view, struct args               0.763 (74%)       0.762 (71%)       0.836 (67%)       0.759 (72%)      0.557 (101%)      0.540 (101%)       0.575 (97%)
+    K2  ENGINE lanes view, flattened args            0.752 (75%)       0.764 (71%)       0.843 (67%)       0.812 (67%)      0.550 (102%)      0.534 (102%)      0.519 (108%)
+    L   ENGINE value fn, SoA lanes                   0.747 (75%)       0.776 (70%)       0.837 (67%)       0.769 (71%)      0.560 (101%)      0.541 (100%)      0.554 (101%)
+    L2  ENGINE value fn, AoS float3                  0.721 (92%)       0.709 (71%)      0.605 (110%)       0.574 (88%)      0.525 (127%)      0.501 (100%)      0.492 (101%)
+
+[5] Dispatch overhead: one call over 64 slots (ns/call, msvc_avx2)
+    A   AoS per-thread, buffers (spec model)      66.9 ns/call
+    H   AoS loop in fn body, buffers              56.2 ns/call
+
+    fastest Slang AoS loop kernel at 1M / llvm_sc_avx2: L2 (0.163 ns/slot)
+
+[6] Multi-thread, L3 1M slots, batch 16384 — ms/iter (GB/s at 36 B/slot)
+                                      sched               1 thr           2 thr           4 thr           8 thr          16 thr          32 thr
+    Rust AoS avx2                     Dynamic       0.227 (166)     0.203 (186)     0.221 (171)     0.204 (185)     0.192 (196)      0.455 (83)
+    Rust AoS avx2                     Static        0.223 (169)     0.176 (215)     0.091 (413)     0.074 (512)     0.054 (697)    0.017 (2189)
+    Rust AoS avx2                     Pinned        0.227 (166)     0.148 (256)     0.100 (379)     0.056 (677)    0.023 (1668)    0.020 (1925)
+    Rust SoA avx2                     Dynamic       0.200 (189)     0.194 (195)     0.128 (294)     0.138 (273)     0.105 (358)     0.153 (246)
+    Rust SoA avx2                     Static        0.200 (188)     0.182 (208)     0.092 (408)     0.100 (378)     0.068 (558)    0.021 (1827)
+    Rust SoA avx2                     Pinned        0.202 (187)     0.112 (336)     0.077 (487)    0.033 (1157)    0.015 (2548)    0.017 (2170)
+    Slang L msvc_avx2 (value, lanes)  Dynamic        0.727 (52)      0.562 (67)     0.256 (147)     0.174 (218)     0.123 (307)     0.169 (223)
+    Slang L msvc_avx2 (value, lanes)  Static         0.725 (52)     0.371 (102)     0.358 (105)     0.181 (208)     0.095 (399)     0.057 (668)
+    Slang L msvc_avx2 (value, lanes)  Pinned         0.738 (51)     0.371 (102)     0.191 (198)     0.096 (392)     0.051 (735)     0.071 (530)
+    Slang I llvm_avx2 (scalar SoA)    Dynamic       0.206 (183)     0.194 (195)     0.168 (225)     0.149 (253)     0.087 (434)     0.144 (261)
+    Slang I llvm_avx2 (scalar SoA)    Static        0.203 (186)     0.127 (296)     0.104 (362)     0.116 (325)     0.042 (899)    0.018 (2080)
+    Slang I llvm_avx2 (scalar SoA)    Pinned        0.208 (181)     0.125 (303)     0.078 (487)    0.033 (1135)    0.015 (2548)    0.017 (2271)
+    Slang L2 llvm_sc_avx2 (value, AoS)Dynamic       0.222 (170)     0.202 (187)     0.213 (177)     0.201 (188)     0.193 (195)     0.167 (226)
+    Slang L2 llvm_sc_avx2 (value, AoS)Static        0.222 (170)     0.173 (218)     0.097 (390)     0.097 (388)     0.058 (647)    0.018 (2107)
+    Slang L2 llvm_sc_avx2 (value, AoS)Pinned        0.226 (167)     0.143 (265)     0.100 (376)     0.056 (674)    0.020 (1922)    0.016 (2397)
+    Slang L llvm_sc_avx2 (value, lanes)Dynamic       0.209 (181)     0.194 (195)     0.165 (229)     0.133 (285)     0.111 (340)     0.152 (249)
+    Slang L llvm_sc_avx2 (value, lanes)Static        0.207 (183)     0.131 (289)     0.092 (409)     0.084 (450)     0.042 (905)    0.036 (1038)
+    Slang L llvm_sc_avx2 (value, lanes)Pinned        0.214 (176)     0.117 (322)     0.077 (487)    0.035 (1088)    0.017 (2161)    0.027 (1373)
+
+[7] Multi-thread, DRAM 16M slots, batch 16384 — ms/iter (GB/s at 36 B/slot)
+                                      sched               1 thr           2 thr           4 thr           8 thr          16 thr          32 thr
+    Rust AoS avx2                     Dynamic        7.805 (77)      8.213 (74)      8.087 (75)      8.694 (69)      9.193 (66)     11.455 (53)
+    Rust AoS avx2                     Static         8.165 (74)      9.030 (67)      9.261 (65)      7.690 (79)      7.784 (78)      7.947 (76)
+    Rust AoS avx2                     Pinned         8.079 (75)      7.657 (79)      7.629 (79)      7.630 (79)     10.554 (57)     10.011 (60)
+    Rust SoA avx2                     Dynamic        9.540 (63)      9.604 (63)      9.192 (66)      9.665 (62)      9.738 (62)     10.148 (60)
+    Rust SoA avx2                     Static        10.274 (59)      9.561 (63)      8.957 (67)      9.512 (63)      9.462 (64)     10.193 (59)
+    Rust SoA avx2                     Pinned         9.446 (64)      8.599 (70)      8.243 (73)      7.963 (76)      7.468 (81)      8.294 (73)
+    Slang L msvc_avx2 (value, lanes)  Dynamic       12.562 (48)     11.472 (53)      8.589 (70)      8.223 (73)      8.353 (72)      9.057 (67)
+    Slang L msvc_avx2 (value, lanes)  Static        12.687 (48)     11.349 (53)      8.240 (73)      7.539 (80)      7.260 (83)      7.612 (79)
+    Slang L msvc_avx2 (value, lanes)  Pinned        12.779 (47)      8.162 (74)      7.662 (79)      7.658 (79)      7.433 (81)      7.587 (80)
+    Slang I llvm_avx2 (scalar SoA)    Dynamic        8.729 (69)      8.955 (67)      8.499 (71)      8.844 (68)      8.488 (71)      8.805 (69)
+    Slang I llvm_avx2 (scalar SoA)    Static         8.744 (69)      8.598 (70)      7.995 (76)      8.024 (75)      8.438 (72)      9.393 (64)
+    Slang I llvm_avx2 (scalar SoA)    Pinned         8.996 (67)      8.171 (74)      7.752 (78)      7.641 (79)      7.228 (84)      7.839 (77)
+    Slang L2 llvm_sc_avx2 (value, AoS)Dynamic        7.875 (77)      7.942 (76)      8.148 (74)      8.090 (75)      8.442 (72)      8.623 (70)
+    Slang L2 llvm_sc_avx2 (value, AoS)Static         7.775 (78)      7.557 (80)      7.122 (85)      7.420 (81)      7.147 (85)      7.397 (82)
+    Slang L2 llvm_sc_avx2 (value, AoS)Pinned         7.846 (77)      7.569 (80)      7.443 (81)      7.510 (80)      6.971 (87)      7.340 (82)
+    Slang L llvm_sc_avx2 (value, lanes)Dynamic        8.761 (69)      8.984 (67)      8.477 (71)      8.536 (71)      8.418 (72)      8.658 (70)
+    Slang L llvm_sc_avx2 (value, lanes)Static         8.793 (69)      8.769 (69)      7.806 (77)      7.986 (76)      7.345 (82)      7.568 (80)
+    Slang L llvm_sc_avx2 (value, lanes)Pinned         8.990 (67)      7.907 (76)      7.731 (78)      7.586 (80)      7.151 (84)      7.619 (79)
+
+correctness failures: 15

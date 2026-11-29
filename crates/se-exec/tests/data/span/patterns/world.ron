@@ -1,0 +1,25 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "car": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Wheels", "Mass"],
+        storage: { "Wheels": LinearN(repeat: 4) },
+    ),
+    "truck": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Wheels", "Mass"],
+        storage: { "Wheels": LinearN(repeat: 6) },
+    ),
+    // Linear1 wheels: the same jobs see a one-element span
+    "bike": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Wheels", "Mass"],
+    ),
+    // counted inventory; Mass in Lookup1 blocks, so weigh runs Indexed over crates
+    "crate": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Mass"],
+        optional: ["Inventory"],
+        storage: { "Inventory": LinearN(repeat: 8, counted: true), "Mass": Lookup1() },
+    ),
+})

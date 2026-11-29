@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// P0 (spec 08 §4): colored constraint jobs, RWLookup, resolved references, repeated phases.
+Schema(
+    components: {
+        "Mass": (fields: [ (name: "x", ty: F32), (name: "w", ty: F32) ]),
+        "Link": (
+            fields: [
+                (name: "a", ty: InstanceRef),
+                (name: "b", ty: InstanceRef),
+                (name: "rest", ty: F32),
+                (name: "hits", ty: U32),
+                (name: "rb", ty: U32x3),            // resolved reference to b (prep)
+            ],
+        ),
+        "Ghost": (fields: [ (name: "x", ty: F32) ]),   // a link target without Mass
+        "Clock": (fields: [ (name: "sum", ty: U32), (name: "steps", ty: U32) ]),
+    },
+)

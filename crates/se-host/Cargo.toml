@@ -1,0 +1,13 @@
+[package]
+name = "se-host"
+description = "Slang-Eng host (spec 04): project bootstrap and hot reload of Slang jobs and config (M5a)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }
+se-schema = { path = "../se-schema" }
+se-slang = { path = "../se-slang" }
+se-exec = { path = "../se-exec" }

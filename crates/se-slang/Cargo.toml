@@ -1,0 +1,12 @@
+[package]
+name = "se-slang"
+description = "Slang-Eng job toolchain: reflection (Slang C API), schema.slang + entry codegen, slang-llvm compile (spec 02)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Links slang.lib from the self-built Slang (third_party/slang-src-2026.8, tools/build-slang.ps1).
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }

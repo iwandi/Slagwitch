@@ -1,0 +1,6 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Pipeline(
+    phases: ["prep", "solve"],
+    repeat: { "solve": 4 },
+    ambiguity: Error,
+)

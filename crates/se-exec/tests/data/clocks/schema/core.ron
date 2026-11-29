@@ -1,0 +1,15 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(
+    components: {
+        // what each phase saw, and an actor's own clock (`clock`: its id, `local`: its time)
+        "Ticks": (fields: [
+            (name: "gameplay", ty: F32),
+            (name: "world", ty: F32),
+            (name: "ui", ty: F32),
+            (name: "world_runs", ty: U32),
+            (name: "ui_saw_world", ty: F32),
+            (name: "clock", ty: U32),
+            (name: "local", ty: F32),
+        ]),
+    },
+)

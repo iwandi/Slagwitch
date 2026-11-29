@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M6a boids benchmark: 100k boids in a 128^3 domain.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+    },
+    spatial: {
+        "world": (
+            dims: 3,
+            bounds: (min: (-64.0, -64.0, -64.0), max: (64.0, 64.0, 64.0)),
+            cell_size: 4,
+            key: "Transform.pos",
+            split_at: 1024,
+            merge_threshold: 0.25,
+        ),
+    },
+)

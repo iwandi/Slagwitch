@@ -1,0 +1,7 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "node": (id_pool: (extent_pages: 16), components: ["Mass"]),
+    "link": (id_pool: (extent_pages: 16), components: ["Link"]),
+    "ghost": (components: ["Ghost"]),
+    "clock": (components: ["Clock"]),
+})

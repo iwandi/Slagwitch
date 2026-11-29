@@ -1,0 +1,9 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Clocks (spec 09 §3): the built-in real -> game -> world and real -> ui, plus a player clock
+// under game (an actor that keeps its speed in bullet time).
+Pipeline(
+    phases: ["gameplay", "world", "ui"],
+    clocks: [ (name: "player", parent: "game") ],
+    phase_clocks: { "world": "world", "ui": "ui" },
+    ambiguity: Error,
+)

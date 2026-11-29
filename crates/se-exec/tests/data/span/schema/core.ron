@@ -1,0 +1,13 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M4e span world: per-instance arrays (LinearN) read and written through Span / RWSpan.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Wheels": (fields: [
+            (name: "angle", ty: F32),
+            (name: "speed", ty: F32, default: 1.0),
+        ]),
+        "Mass": (fields: [ (name: "kg", ty: F32, default: 1.0) ]),
+        "Inventory": (fields: [ (name: "item", ty: U32), (name: "qty", ty: U16) ]),
+    },
+)

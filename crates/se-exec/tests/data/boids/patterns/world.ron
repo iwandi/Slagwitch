@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "boid": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity"],
+        default: Spatial(domain: "world", group: ["Transform", "Velocity"]),
+    ),
+    "marker": (
+        id_pool: (extent_pages: 2),
+        components: ["Ui", "Hits", "Near"],
+        default: Spatial(domain: "ui", group: ["Ui"]),
+    ),
+    // not spatial: never in the index
+    "rock": (
+        id_pool: (extent_pages: 2),
+        components: ["Transform"],
+    ),
+})

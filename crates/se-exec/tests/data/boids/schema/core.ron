@@ -1,0 +1,30 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M6a boids: a 3D spatial domain keyed by Transform.pos.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        // 2D markers: a fine grid (1M cells) exercises the binary-search row lookup
+        "Ui": (fields: [ (name: "origin", ty: F32x2) ]),
+        "Hits": (fields: [ (name: "n", ty: U32) ]),
+        "Near": (fields: [ (name: "n", ty: U32), (name: "a", ty: U32), (name: "b", ty: U32), (name: "c", ty: U32) ]),
+    },
+    spatial: {
+        "world": (
+            dims: 3,
+            bounds: (min: (-32.0, -32.0, -32.0), max: (32.0, 32.0, 32.0)),
+            cell_size: 8,
+            key: "Transform.pos",
+            split_at: 1024,
+            merge_threshold: 0.25,
+        ),
+        "ui": (
+            dims: 2,
+            bounds: (min: (0.0, 0.0), max: (1024.0, 1024.0)),
+            cell_size: 1,
+            key: "Ui.origin",
+            split_at: 256,
+            merge_threshold: 0.25,
+        ),
+    },
+)

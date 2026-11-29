@@ -1,0 +1,12 @@
+[package]
+name = "s5-job-model"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike S5: per-slot job functions, reflection via the Slang C API, generated batch entries"
+
+# Zero crate dependencies. Links slang.lib from the self-built Slang (third_party/slang-src-2026.8).
+
+[profile.release]
+opt-level = 3
+debug = 1

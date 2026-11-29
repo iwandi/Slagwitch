@@ -1,0 +1,19 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "hunter": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity", "Target"],
+    ),
+    // Health in Lookup1 blocks: Lookup<Health> resolves through a key search
+    "prey": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity", "Health"],
+        storage: { "Health": Lookup1() },
+    ),
+    // everything Lookup1: Lookup<Transform> on a beacon takes the search path too
+    "beacon": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Beacon"],
+        default: Lookup1(),
+    ),
+})

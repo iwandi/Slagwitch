@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// M4d detector world: a worker detects changes and records structural commands.
+Schema(
+    components: {
+        "Health": (fields: [
+            (name: "hp", ty: F32, default: 100.0),
+            (name: "max", ty: F32, default: 100.0),
+        ]),
+        "Burning": (fields: [ (name: "rate", ty: F32, default: 4.0) ]),
+        // added with a value from Slang: f32 + u16 exercises the payload stores
+        "Shield": (fields: [ (name: "strength", ty: F32), (name: "kind", ty: U16) ]),
+        // detector visit counter (kept apart from Health so counting does not stamp Health)
+        "Checks": (fields: [ (name: "n", ty: U32) ]),
+    },
+    commands: {
+        "Death": (fields: [ (name: "who", ty: InstanceRef), (name: "at", ty: U32) ]),
+    },
+)

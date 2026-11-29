@@ -1,0 +1,7 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "prop":    (id_pool: (extent_pages: 64), components: ["Transform", "Renderable"], default: Linear1(block_order: 18)),
+    "spinner": (id_pool: (extent_pages: 64), components: ["Transform", "Renderable", "Spin"], default: Linear1(block_order: 18)),
+    // not rendered: its structural churn must not force full mirror syncs (spec 08 §4.4)
+    "tracer": (components: ["Spin"]),
+})

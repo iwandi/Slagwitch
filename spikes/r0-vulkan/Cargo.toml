@@ -1,0 +1,14 @@
+[package]
+name = "r0-vulkan"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Spike R0: raw Win32 window, Vulkan device via ash, Slang -> SPIR-V triangle with hot reload"
+
+[dependencies]
+# Thin Vulkan binding. `linked` links vulkan-1.lib from the Vulkan SDK and pulls in no other crates.
+ash = { version = "=0.38.0", default-features = false, features = ["linked", "debug", "std"] }
+
+[profile.release]
+opt-level = 3
+debug = 1
