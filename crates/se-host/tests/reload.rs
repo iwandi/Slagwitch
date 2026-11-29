@@ -43,7 +43,8 @@ fn project(test: &str) -> (PathBuf, EngineConfig) {
 
 fn edit(dir: &Path, file: &str, from: &str, to: &str) {
     let p = dir.join(file);
-    let s = std::fs::read_to_string(&p).unwrap();
+    // A checkout with core.autocrlf has CRLF fixtures; the edits are written with "\n".
+    let s = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
     assert!(s.contains(from), "{file} does not contain {from:?}");
     std::fs::write(&p, s.replace(from, to)).unwrap();
 }

@@ -30,7 +30,11 @@ if (-not (Test-Path "$llvm\lib\cmake\clang\ClangConfig.cmake")) { throw "LLVM/Cl
 
 # Slang-Eng patches (tools\patches\slang-<version>-*.patch), applied once.
 foreach ($patch in Get-ChildItem (Join-Path $PSScriptRoot "patches\slang-$Version-*.patch")) {
+    # Expected to fail on a fresh clone. PowerShell 5.1 turns native stderr into a terminating
+    # error under 'Stop', even with 2>$null, so relax it for this probe.
+    $ErrorActionPreference = 'Continue'
     git -C $src apply --reverse --check $patch.FullName 2>$null
+    $ErrorActionPreference = 'Stop'
     if ($LASTEXITCODE -eq 0) { Write-Host "patch already applied: $($patch.Name)"; continue }
     git -C $src apply $patch.FullName
     if ($LASTEXITCODE) { throw "failed to apply $($patch.Name)" }
