@@ -65,6 +65,19 @@ public struct HandleAttribute {};
 [__AttributeUsage(_AttributeTargets.Param)]
 public struct InstanceIdAttribute {};
 
+// [Spawns(n, overrides)] on WorldCommands (spec 10 §5.1): up to n spawns per slot, each with up to
+// `overrides` field sets (default 4).
+[__AttributeUsage(_AttributeTargets.Param)]
+public struct SpawnsAttribute { int count; int overrides; };
+
+// [Parent("C.ref")] Parent<P> / [Children("P.list")] Children<C> (spec 10 §8.3): the InstanceRef
+// field or list the glue resolves.
+[__AttributeUsage(_AttributeTargets.Param)]
+public struct ParentAttribute { string path; };
+
+[__AttributeUsage(_AttributeTargets.Param)]
+public struct ChildrenAttribute { string path; };
+
 // ---- engine uniforms -------------------------------------------------------------------------
 // Clocks (spec 09 §3): built-in ids; projects add more (the runtime names them).
 public static const uint MAX_CLOCKS = 16u;
@@ -72,6 +85,40 @@ public static const uint CLOCK_REAL = 0u;   // the host's time step
 public static const uint CLOCK_GAME = 1u;   // under real: pauses and scales gameplay
 public static const uint CLOCK_WORLD = 2u;  // under game: physics, world animation (bullet time)
 public static const uint CLOCK_UI = 3u;     // under real: runs while the game is paused
+
+// [GpuJob("name")] on a job function (spec 12 §3): the job runs on the GPU, one thread per
+// instance id; the renderer dispatches it every frame after the mirror sync.
+[__AttributeUsage(_AttributeTargets.Function)]
+public struct GpuJobAttribute { string name; };
+
+// The engine uniform of GPU jobs (spec 12 §3): screen size in pixels, time, time step, frame,
+// and the frame's view-projection rows (reverse-Z, Vulkan clip space with y down).
+public struct GpuView
+{
+    public float2 screen;
+    public float time;
+    public float dt;
+    public uint frame;
+    public uint pad0;
+    public uint pad1;
+    public uint pad2;
+    public float4 vp[4];
+};
+
+public GpuView gpu_view(StructuredBuffer<uint> w, uint at)
+{
+    GpuView v;
+    v.screen = float2(asfloat(w[at]), asfloat(w[at + 1u]));
+    v.time = asfloat(w[at + 2u]);
+    v.dt = asfloat(w[at + 3u]);
+    v.frame = w[at + 4u];
+    v.pad0 = 0u;
+    v.pad1 = 0u;
+    v.pad2 = 0u;
+    for (uint r = 0u; r < 4u; ++r)
+        v.vp[r] = float4(asfloat(w[at + 8u + 4u * r]), asfloat(w[at + 9u + 4u * r]), asfloat(w[at + 10u + 4u * r]), asfloat(w[at + 11u + 4u * r]));
+    return v;
+}
 
 // Per-frame data every job may take as a uniform parameter.
 public struct Frame
@@ -484,6 +531,10 @@ public static const uint WCMD_REMOVE_AT = 6u;
 public static const uint WCMD_SPAWN = 7u;
 public static const uint WCMD_CLOCK_SCALE = 8u;
 public static const uint WCMD_CLOCK_PAUSE = 9u;
+public static const uint WCMD_SPAWN_TEMPLATE = 10u;
+public static const uint WCMD_SET = 11u;
+public static const uint WCMD_ATTACH = 12u;
+public static const uint WCMD_DETACH = 13u;
 // id of provisional handles returned by WorldCommands.spawn (in the never-used last id page)
 public static const uint FAB_PROVISIONAL_ID = 0xFFFFFFFEu;
 
@@ -595,6 +646,139 @@ public struct WorldCommands
             return INSTANCE_NULL;
         return (uint64_t(at) << 32) | uint64_t(FAB_PROVISIONAL_ID);
     }
+    // Spawns an instance from template `t` (a TEMPLATE_* constant, spec 10 §5.1): one record; the
+    // template's pattern, values and pool apply at the sync point. Provisional handle as `spawn`.
+    public uint64_t spawn_template(uint t)
+    {
+        uint at;
+        if (!begin(WCMD_SPAWN_TEMPLATE, t, INSTANCE_NULL, 0u, at))
+            return INSTANCE_NULL;
+        return (uint64_t(at) << 32) | uint64_t(FAB_PROVISIONAL_ID);
+    }
+    // Sets one field (a FIELD_<C>_<f> constant) at the sync point, after spawns and additions:
+    // spawn overrides, or a write into another instance that needs no ordering.
+    public void set(uint64_t h, uint field, float v) { uint at; if (begin(WCMD_SET, field, h, 1u, at)) w[at + 4u] = asuint(v); }
+    public void set(uint64_t h, uint field, float2 v) { uint at; if (begin(WCMD_SET, field, h, 2u, at)) { w[at + 4u] = asuint(v.x); w[at + 5u] = asuint(v.y); } }
+    public void set(uint64_t h, uint field, float3 v)
+    {
+        uint at;
+        if (begin(WCMD_SET, field, h, 3u, at)) { w[at + 4u] = asuint(v.x); w[at + 5u] = asuint(v.y); w[at + 6u] = asuint(v.z); }
+    }
+    public void set(uint64_t h, uint field, float4 v)
+    {
+        uint at;
+        if (begin(WCMD_SET, field, h, 4u, at)) { w[at + 4u] = asuint(v.x); w[at + 5u] = asuint(v.y); w[at + 6u] = asuint(v.z); w[at + 7u] = asuint(v.w); }
+    }
+    public void set(uint64_t h, uint field, uint v) { uint at; if (begin(WCMD_SET, field, h, 1u, at)) w[at + 4u] = v; }
+    public void set(uint64_t h, uint field, int v) { uint at; if (begin(WCMD_SET, field, h, 1u, at)) w[at + 4u] = asuint(v); }
+    public void set(uint64_t h, uint field, uint64_t v) { uint at; if (begin(WCMD_SET, field, h, 2u, at)) { w[at + 4u] = uint(v); w[at + 5u] = uint(v >> 32); } }
+    public void set(uint64_t h, uint field, uint2 v) { uint at; if (begin(WCMD_SET, field, h, 2u, at)) { w[at + 4u] = v.x; w[at + 5u] = v.y; } }
+    public void set(uint64_t h, uint field, uint4 v)
+    {
+        uint at;
+        if (begin(WCMD_SET, field, h, 4u, at)) { w[at + 4u] = v.x; w[at + 5u] = v.y; w[at + 6u] = v.z; w[at + 7u] = v.w; }
+    }
+    // Relations (spec 10 §8.2): attaches `child` to `parent` under relation `rel` (a REL_*
+    // constant), leaving its previous parent; both sides change together at the sync point.
+    public void attach(uint64_t child, uint64_t parent, uint rel)
+    {
+        uint at;
+        if (begin(WCMD_ATTACH, rel, child, 2u, at)) { w[at + 4u] = uint(parent); w[at + 5u] = uint(parent >> 32); }
+    }
+    public void detach(uint64_t child, uint rel) { uint at; begin(WCMD_DETACH, rel, child, 0u, at); }
+};
+
+// ---- gameplay (spec 10) --------------------------------------------------------------------------
+// PlayerInput buttons (§3.3): bit 0 held, bit 1 pressed this frame, bit 2 released this frame.
+public static const uint INPUT_HELD = 1u;
+public static const uint INPUT_PRESSED = 2u;
+public static const uint INPUT_RELEASED = 4u;
+
+// A scope's handle table (§7.2), written by the host: the global (h[0]), the teams, or the
+// player slots (`mask`: occupied slots).
+public struct ScopeTable
+{
+    public uint64_t h[8];
+    public uint n;
+    public uint mask;
+};
+
+// `Global<C>`: component C of the global singleton.
+public struct Global<C : IComponent>
+{
+    Lookup<C> l;
+    uint64_t h;
+    public __init(Lookup<C> lookup, ScopeTable t) { l = lookup; h = t.h[0]; }
+    public uint64_t handle() { return h; }
+    public bool get(out C v) { return l.get(h, v); }
+    public C value() { C v; l.get(h, v); return v; }
+};
+
+// `Teams<C>`: component C of each team singleton, by team index.
+public struct Teams<C : IComponent>
+{
+    Lookup<C> l;
+    ScopeTable t;
+    public __init(Lookup<C> lookup, ScopeTable table) { l = lookup; t = table; }
+    public uint count() { return t.n; }
+    public uint64_t handle(uint k) { return k < t.n ? t.h[k] : INSTANCE_NULL; }
+    public bool get(uint k, out C v) { return l.get(handle(k), v); }
+};
+
+// `Players<C>`: component C of each joined player, by slot.
+public struct Players<C : IComponent>
+{
+    Lookup<C> l;
+    ScopeTable t;
+    public __init(Lookup<C> lookup, ScopeTable table) { l = lookup; t = table; }
+    public uint count() { return countbits(t.mask); }
+    // the i-th occupied slot
+    public uint slot(uint i)
+    {
+        uint m = t.mask;
+        for (uint k = 0u; k < i; ++k)
+            m &= m - 1u;
+        return m == 0u ? 8u : firstbitlow(m);
+    }
+    public bool has(uint s) { return s < 8u && ((t.mask >> s) & 1u) != 0u; }
+    public uint64_t handle(uint s) { return has(s) ? t.h[s] : INSTANCE_NULL; }
+    public bool get(uint s, out C v) { return l.get(handle(s), v); }
+};
+
+// `[Parent("Child.ref")] Parent<C>`: component C of the instance the slot's InstanceRef field
+// names (relation child -> parent, §8.3), resolved by the glue.
+public struct Parent<C : IComponent>
+{
+    Lookup<C> l;
+    uint64_t h;
+    public __init(Lookup<C> lookup, uint64_t parent) { l = lookup; h = parent; }
+    public uint64_t handle() { return h; }
+    public bool has() { return l.has(h); }
+    public bool get(out C v) { return l.get(h, v); }
+};
+
+// `[Children("Parent.list")] Children<C>`: component C of each instance in the slot's
+// InstanceRef list (relation parent -> children, §8.3). `RWChildren<C>` also writes them: a 1:n
+// relation gives every child one parent, so parents never share a child and need no coloring.
+public struct Children<C : IComponent>
+{
+    Span<uint64_t> list;
+    Lookup<C> l;
+    public __init(Span<uint64_t> s, Lookup<C> lookup) { list = s; l = lookup; }
+    public uint count() { return list.count(); }
+    public uint64_t handle(uint k) { return list.get(k); }
+    public bool get(uint k, out C v) { return l.get(list.get(k), v); }
+};
+
+public struct RWChildren<C : IComponent>
+{
+    Span<uint64_t> list;
+    RWLookup<C> l;
+    public __init(Span<uint64_t> s, RWLookup<C> lookup) { list = s; l = lookup; }
+    public uint count() { return list.count(); }
+    public uint64_t handle(uint k) { return list.get(k); }
+    public bool get(uint k, out C v) { return l.get(list.get(k), v); }
+    public bool set(uint k, C v) { return l.set(list.get(k), v); }
 };
 
 // ---- per-instance arrays (spec 02 §1.1, M4e) ----------------------------------------------------

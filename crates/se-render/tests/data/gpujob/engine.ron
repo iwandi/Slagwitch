@@ -1,0 +1,3 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// GPU job test project (spec 12 W1): the render module for the renderer
+Engine(modules: ["../../../render"])

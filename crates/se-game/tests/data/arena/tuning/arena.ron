@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Tuning({
+    "unit": (values: { "drift": 2.5, "hp": 100.0 }),
+    "kinds": (rows: {
+        "fast": { "speed": 4.0, "points": 10 },
+        "slow": { "speed": 1.0, "points": 5 },
+    }),
+})

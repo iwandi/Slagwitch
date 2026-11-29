@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Startup(spawn: [
+    (template: "fast_unit", init: { "Transform.pos": Grid(origin: (-20.0, 0.0, -20.0), spacing: (4.0, 0.0, 4.0), dims: (10, 1, 10)) }),
+])

@@ -52,6 +52,37 @@ Schema(
         // where a texture comes from (UTF-8 path relative to the imported file, or "*k" for the
         // k-th embedded image); decoding and sampling come with textures in the renderer
         "TextureSource": (fields: [ (name: "byte", ty: U8) ]),
+        // a texture (spec 11 §4): its size, format (0 RGBA8 UNORM, 1 RGBA8 sRGB) and pixel blob.
+        // The renderer keeps one GPU image per texture, bindless at the texture's id, and uploads
+        // it again when the type's blobs change
+        "Texture": (fields: [
+            (name: "width", ty: U32),
+            (name: "height", ty: U32),
+            (name: "format", ty: U32),
+            (name: "pixels", ty: U32),              // TexturePixels blob
+        ]),
+        "TexturePixels": (fields: [ (name: "texel", ty: U32) ]),   // RGBA8, rows top to bottom
+        // an SDF atlas (spec 11 §5.2): a font's glyphs or an icon set as MTSDF cells in a texture
+        "SdfAtlas": (fields: [
+            (name: "texture", ty: U32),             // Texture id
+            (name: "glyphs", ty: U32),              // SdfGlyph blob, sorted by key
+            (name: "glyph_count", ty: U32),
+            (name: "kerning", ty: U32),             // SdfKerning blob, sorted by pair
+            (name: "kerning_count", ty: U32),
+            (name: "em", ty: F32),                  // atlas texels per em
+            (name: "range", ty: F32),               // distance range in texels
+            (name: "ascender", ty: F32),            // line metrics in em
+            (name: "descender", ty: F32),
+            (name: "line_height", ty: F32),
+            (name: "size", ty: F32x2),              // atlas texels
+        ]),
+        "SdfGlyph": (fields: [
+            (name: "key", ty: U32),                 // codepoint (fonts) or icon index
+            (name: "advance", ty: F32),             // em
+            (name: "plane", ty: F32x4),             // cell relative to the pen: left, bottom, right, top (em, y up)
+            (name: "uv", ty: F32x4),                // cell in the atlas: x0, y0, x1, y1 (texels, y down)
+        ]),
+        "SdfKerning": (fields: [ (name: "pair", ty: U32), (name: "k", ty: F32) ]),   // first << 16 | second
         // an imported model (se-import): its node hierarchy, parents first, and the meshes of
         // each node; `se_import::spawn_model` turns it into instances
         "Model": (fields: [

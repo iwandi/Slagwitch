@@ -1,0 +1,9 @@
+[package]
+name = "se-font"
+description = "Slang-Eng SDF atlases (spec 11 §5): fonts and vector icons through msdfgen + FreeType (built from source) into packed MTSDF atlases with glyph metrics, cached on disk"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]

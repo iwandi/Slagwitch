@@ -1,8 +1,11 @@
 //! The M8a renderer (spec 07 §3–§6): fabric mirror upload, GPU instance cull, compute meshlet
 //! cull, mesh-shader draw. The CPU work per frame is independent of the instance count except for the
-//! mirror sync (changed pages only); everything per instance runs on the GPU.
-use crate::assets::AssetTypes;
+//! mirror sync (changed pages only); everything per instance runs on the GPU. With the UI module's
+//! components in the schema, the UI pass (spec 11 §7) builds and draws the UI's quads on the GPU
+//! too; textures are bindless images at their asset ids (11 §4).
+use crate::assets::{AssetTypes, TEXTURE_RGBA8_SRGB, texture_record};
 use crate::gpu::{self, Buffer, Gpu, Image, Mem};
+use crate::gpujobs::{self, GpuJobs};
 use crate::mesh::GROUP_MESHLETS;
 use crate::mirror::{Mirror, UploadStats};
 use crate::{shader, win32};
@@ -29,8 +32,32 @@ const ITEM_BYTES: u64 = 8;
 /// Workgroups per grid row: devices wrap the X count at 2^16 whatever they report (render.slang `GRID_ROW`).
 const GRID_ROW: u32 = 65535;
 const PROBE_WORDS: usize = 16;
-/// Storage-buffer bindings of the scene set (render.slang bindings 0..5).
-const BINDINGS: u32 = 6;
+/// Storage-buffer bindings of set 0: the scene's (render.slang 0..5), the UI pass's (ui.slang
+/// 6..9), procedural shapes (proc.slang 10..12), GPU-resident columns (13: this frame's copy,
+/// 15: the last frame's) and GPU job parameter blocks (14, spec 12).
+const BINDINGS: u32 = 16;
+/// Bindless textures (set 1): texture asset ids below this are sampled.
+pub const MAX_TEXTURES: u32 = 256;
+/// UI elements sorted per frame (ui.slang `MAX_ELEMS`): gathered and sorted halves of `ui_elems`.
+const UI_MAX_ELEMS: u64 = 16384;
+/// ui.slang `SORT_CHUNK`, `MERGE_LEVELS`.
+const UI_SORT_CHUNK: u64 = 2048;
+const UI_MERGE_LEVELS: u32 = 3;
+const UI_QUAD_BYTES: u64 = 128;
+/// ui.slang `ui_args`: counts, indirect draw, emit grid.
+const UI_ARGS: [u32; 10] = [0; 10];
+const UI_ARG_DRAW: u64 = 8;
+const UI_ARG_GRID: u64 = 24;
+/// The UI module's mirrored components (spec 11 §6.1).
+const UI_COMPONENTS: [&str; 5] = ["UiLayout", "UiStyle", "UiText", "UiIcon", "UiImage"];
+/// Id pages with UI elements the gather pass walks (after `UiView` in its buffer).
+const UI_MAX_PAGES: usize = 256;
+/// proc.slang `proc_args`: mesh grid, items, items wanted, triangles (zeroed per frame).
+const PROC_ARGS: [u32; 8] = [0; 8];
+/// Pages of Procedural instances the cull walks (after `ProcView`).
+const PROC_MAX_PAGES: usize = 4096;
+/// Stats words: the scene's, the UI pass's (2), the procedural pass's (2).
+const STATS_WORDS: usize = INDIRECT_WORDS + 4;
 
 pub struct RenderConfig {
     /// Khronos validation layer (if installed).
@@ -81,6 +108,12 @@ pub struct GpuStats {
     pub meshlets_in: u32,
     pub meshlets_drawn: u32,
     pub triangles: u32,
+    /// UI elements drawn and the quads they asked for (the UI pass, spec 11 §7).
+    pub ui_elements: u32,
+    pub ui_quads: u32,
+    /// Procedural shapes (spec 12 §4): tiles generated, triangles (only with `Renderer::stats`).
+    pub proc_tiles: u32,
+    pub proc_triangles: u32,
     /// GPU time of the frame's command buffer.
     pub gpu_ms: f64,
 }
@@ -126,6 +159,72 @@ struct View {
     item_capacity: u32,
 }
 
+/// ui.slang `UiView`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UiView {
+    screen: [f32; 2],
+    id_end: u32,
+    shift: u32,
+    layout_l1: u32,
+    style_l1: u32,
+    text_l1: u32,
+    icon_l1: u32,
+    image_l1: u32,
+    atlas_ix: u32,
+    glyph_ix: u32,
+    kerning_ix: u32,
+    /// Id pages listed after the view (the pages holding UiLayout).
+    page_count: u32,
+    max_quads: u32,
+    atlas_count: u32,
+    layout_col: u32,
+    layout_words: u32,
+    pad: [u32; 3],
+}
+
+/// proc.slang `ProcView` (the page list follows it).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcView {
+    vp: [[f32; 4]; 4],
+    planes: [[f32; 4]; 5],
+    camera: [f32; 4],
+    light: [f32; 4],
+    shift: u32,
+    transform_l1: u32,
+    renderable_l1: u32,
+    proc_l1: u32,
+    proc_col: u32,
+    proc_words: u32,
+    page_count: u32,
+    item_capacity: u32,
+    lod_scale: f32,
+    lod_px: f32,
+    flags: u32,
+    pad: u32,
+}
+
+/// The procedural pass (spec 12 §4).
+struct ProcPass {
+    cull: vk::Pipeline,
+    finalize: vk::Pipeline,
+    draw: vk::Pipeline,
+    comp: u32,
+}
+
+/// The UI pass's pipelines and the component ids it reads.
+struct UiPass {
+    gather: vk::Pipeline,
+    local_sort: vk::Pipeline,
+    merge: vk::Pipeline,
+    scan: vk::Pipeline,
+    emit: vk::Pipeline,
+    draw: vk::Pipeline,
+    /// UiLayout, UiStyle, UiText, UiIcon, UiImage (u32::MAX: not in the schema).
+    comps: [u32; 5],
+}
+
 /// One instance as the GPU reads it from the mirror (`Renderer::probe`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Probe {
@@ -145,6 +244,20 @@ struct FrameRes {
     indirect: Buffer,
     stats: Buffer,
     queries: vk::QueryPool,
+    ui_view: Buffer,
+    ui_elems: Buffer,
+    ui_quads: Buffer,
+    ui_args: Buffer,
+    /// Quads the UI pass wanted in this slot's last frame (grows `ui_quads`).
+    ui_wanted: u32,
+    /// Procedural shapes (spec 12 §4): view and page list, (instance, tile) items, counts.
+    proc_view: Buffer,
+    proc_items: Buffer,
+    proc_args: Buffer,
+    /// GPU job parameter blocks (spec 12 §3).
+    job_params: Buffer,
+    /// Procedural tiles the last frame in this slot wanted (grows `proc_items`).
+    proc_wanted: u32,
     used: bool,
     captured: bool,
     /// Draws the cull wanted in this slot's last frame (grows `draws`).
@@ -176,11 +289,33 @@ pub struct Renderer {
     finalize_items: vk::Pipeline,
     probe_pipe: vk::Pipeline,
     draw: vk::Pipeline,
+    ui: Option<UiPass>,
+    proc: Option<ProcPass>,
+    /// GPU jobs (spec 12 §3) and the GPU-resident columns they write (`gcol_ids` ids each), one
+    /// copy per frame slot: a frame's jobs read the last frame's copy and write their own, so no
+    /// frame waits for the previous one's readers.
+    gjobs: Option<GpuJobs>,
+    gcol: [Buffer; FRAMES],
+    gcol_ids: u32,
+    started: Instant,
+    last_frame: Instant,
+    tex_layout: vk::DescriptorSetLayout,
+    tex_pool: vk::DescriptorPool,
+    tex_set: vk::DescriptorSet,
+    sampler: vk::Sampler,
+    /// GPU images of the texture assets, by id.
+    textures: Vec<Option<Image>>,
+    /// Stream epochs of the texture types at the last upload.
+    tex_epoch: Option<(u32, u32)>,
     assets: AssetTypes,
     probe: Buffer,
     capture: Buffer,
     frames: Vec<FrameRes>,
     mirror: Mirror,
+    /// Mirrored components and watched asset types (the mirror is rebuilt with GPU jobs).
+    mirror_comps: Vec<u32>,
+    mirror_assets: Vec<u32>,
+    gjob_pipes: Vec<vk::Pipeline>,
     transform: u32,
     renderable: u32,
     /// Mesh workgroups one indirect draw can launch: the cap on (draw, meshlet) items per frame.
@@ -211,6 +346,12 @@ impl Renderer {
         let (transform, renderable) = (comp("Transform")?, comp("Renderable")?);
         let t0 = Instant::now();
         let spirv = shader::compile_scene(&s, &cfg.out_dir)?;
+        // the UI pass when the schema has the UI module (its layout component)
+        let ui_comps = UI_COMPONENTS.map(|n| s.find_component(n).unwrap_or(u32::MAX));
+        let ui_spirv = if ui_comps[0] != u32::MAX { Some(shader::compile_ui(&cfg.out_dir)?) } else { None };
+        // procedural shapes when the schema has Procedural (spec 12 §4)
+        let proc_comp = s.find_component("Procedural");
+        let proc_spirv = if proc_comp.is_some() { Some(shader::compile_proc(&cfg.out_dir)?) } else { None };
         let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
         let window = match target {
             Target::Window(w) => Some(w),
@@ -229,7 +370,8 @@ impl Renderer {
         let ssbo = vk::BufferUsageFlags::STORAGE_BUFFER;
 
         // ---- pipelines -------------------------------------------------------------------------------
-        let stages = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT;
+        let stages =
+            vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let bindings: Vec<_> = (0..BINDINGS)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -239,13 +381,29 @@ impl Renderer {
                     .stage_flags(stages)
             })
             .collect();
-        let (set_layout, layout, desc_pool, sets, module) = unsafe {
+        let (set_layout, tex_layout, layout, desc_pool, sets, module) = unsafe {
             let set_layout = d
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
                 .map_err(|e| format!("{e:?}"))?;
-            let layouts = [set_layout];
+            // set 1: bindless textures, written when texture assets appear (partially bound)
+            let tex_binding = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(MAX_TEXTURES)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE)];
+            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+            let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+            let tex_layout = d
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&tex_binding).push_next(&mut flags_info),
+                    None,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let layouts = [set_layout, tex_layout];
+            // a GPU job's parameter block offset (spec 12 §3)
+            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(4)];
             let layout = d
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None)
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None)
                 .map_err(|e| format!("{e:?}"))?;
             let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: BINDINGS * FRAMES as u32 }];
             let desc_pool = d
@@ -256,9 +414,33 @@ impl Renderer {
                 .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&ls))
                 .map_err(|e| format!("{e:?}"))?;
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None).map_err(|e| format!("{e:?}"))?;
-            (set_layout, layout, desc_pool, sets, module)
+            (set_layout, tex_layout, layout, desc_pool, sets, module)
         };
-        let compute = |name: &std::ffi::CStr| -> Result<vk::Pipeline, String> {
+        let (tex_pool, tex_set, sampler) = unsafe {
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: MAX_TEXTURES }];
+            let pool = d
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
+                .map_err(|e| format!("{e:?}"))?;
+            let ls = [tex_layout];
+            let set = d
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&ls))
+                .map_err(|e| format!("{e:?}"))?[0];
+            let sampler = d
+                .create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(vk::Filter::LINEAR)
+                        .min_filter(vk::Filter::LINEAR)
+                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .max_lod(0.0),
+                    None,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            (pool, set, sampler)
+        };
+        let compute_in = |module: vk::ShaderModule, name: &std::ffi::CStr| -> Result<vk::Pipeline, String> {
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(name);
             unsafe {
                 d.create_compute_pipelines(
@@ -270,6 +452,7 @@ impl Renderer {
                 .map_err(|(_, e)| format!("compute pipeline: {e:?}"))
             }
         };
+        let compute = |name: &std::ffi::CStr| compute_in(module, name);
         let cull = compute(c"cullMain")?;
         let finalize = compute(c"finalizeMain")?;
         let meshlet_cull = compute(c"meshletCullMain")?;
@@ -295,8 +478,43 @@ impl Renderer {
                 (None, Some(img), OFFSCREEN, e)
             }
         };
-        let draw = create_draw_pipeline(d, module, layout, color_format)?;
+        let draw = create_draw_pipeline(d, module, layout, color_format, c"meshMain", c"fragMain")?;
         unsafe { d.destroy_shader_module(module, None) };
+        let ui = match ui_spirv {
+            Some(code) => {
+                let m = unsafe {
+                    d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("{e:?}"))?
+                };
+                let pass = UiPass {
+                    gather: compute_in(m, c"uiGatherMain")?,
+                    local_sort: compute_in(m, c"uiLocalSortMain")?,
+                    merge: compute_in(m, c"uiMergeMain")?,
+                    scan: compute_in(m, c"uiScanMain")?,
+                    emit: compute_in(m, c"uiEmitMain")?,
+                    draw: create_ui_pipeline(d, m, layout, color_format)?,
+                    comps: ui_comps,
+                };
+                unsafe { d.destroy_shader_module(m, None) };
+                Some(pass)
+            }
+            None => None,
+        };
+        let proc = match (proc_spirv, proc_comp) {
+            (Some(code), Some(comp)) => {
+                let m = unsafe {
+                    d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("{e:?}"))?
+                };
+                let pass = ProcPass {
+                    cull: compute_in(m, c"procCullMain")?,
+                    finalize: compute_in(m, c"procFinalizeMain")?,
+                    draw: create_draw_pipeline(d, m, layout, color_format, c"procMeshMain", c"procFragMain")?,
+                    comp,
+                };
+                unsafe { d.destroy_shader_module(m, None) };
+                Some(pass)
+            }
+            _ => None,
+        };
         let depth = gpu.image(extent, DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageAspectFlags::DEPTH)?;
 
         // ---- frames ------------------------------------------------------------------------------
@@ -323,10 +541,32 @@ impl Renderer {
                             | vk::BufferUsageFlags::TRANSFER_SRC,
                         Mem::Device,
                     )?,
-                    stats: gpu.buffer(4 * INDIRECT_WORDS as u64, vk::BufferUsageFlags::TRANSFER_DST, Mem::Readback)?,
+                    stats: gpu.buffer(4 * STATS_WORDS as u64, vk::BufferUsageFlags::TRANSFER_DST, Mem::Readback)?,
                     queries: d
                         .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None)
                         .map_err(|e| format!("{e:?}"))?,
+                    ui_view: gpu.buffer((std::mem::size_of::<UiView>() + 4 * UI_MAX_PAGES) as u64, ssbo, Mem::Upload)?,
+                    ui_elems: gpu.buffer(3 * UI_MAX_ELEMS * 16, ssbo, Mem::Device)?,
+                    ui_quads: gpu.buffer(UI_QUAD_BYTES * 1024, ssbo, Mem::Device)?,
+                    ui_args: gpu.buffer(
+                        std::mem::size_of_val(&UI_ARGS) as u64,
+                        ssbo | vk::BufferUsageFlags::INDIRECT_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::TRANSFER_SRC,
+                        Mem::Device,
+                    )?,
+                    ui_wanted: 0,
+                    proc_view: gpu.buffer((std::mem::size_of::<ProcView>() + 4 * PROC_MAX_PAGES) as u64, ssbo, Mem::Upload)?,
+                    proc_items: gpu.buffer(8 * 1024, ssbo, Mem::Device)?,
+                    proc_args: gpu.buffer(
+                        64,
+                        ssbo | vk::BufferUsageFlags::INDIRECT_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::TRANSFER_SRC,
+                        Mem::Device,
+                    )?,
+                    job_params: gpu.buffer(4096, ssbo, Mem::Upload)?,
+                    proc_wanted: 0,
                     used: false,
                     captured: false,
                     wanted: 0,
@@ -335,8 +575,20 @@ impl Renderer {
             frames.push(f);
         }
         let probe = gpu.buffer(64, ssbo | vk::BufferUsageFlags::TRANSFER_SRC, Mem::Readback)?;
+        let gcol_usage = ssbo | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let gcol = [gpu.buffer(64, gcol_usage, Mem::Device)?, gpu.buffer(64, gcol_usage, Mem::Device)?];
         let capture = gpu.buffer(extent.width as u64 * extent.height as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST, Mem::Readback)?;
-        let mirror = Mirror::new(fabric, &[transform, renderable], FRAMES);
+        let mut mirrored = vec![transform, renderable];
+        mirrored.extend(ui_comps.iter().copied().filter(|&c| c != u32::MAX));
+        mirrored.extend(proc_comp);
+        let mirror_comps = mirrored.clone();
+        let mut mirror = Mirror::new(fabric, &mirrored, FRAMES);
+        // asset blobs the GPU reads from the mirror: rewrites reach it next frame (textures are
+        // images, uploaded on their own)
+        let watched: Vec<u32> =
+            (0..s.component_count()).filter(|&c| s.is_asset(c) && c != assets.texture && c != assets.texture_pixels).collect();
+        mirror.watch_assets(&watched);
+        let mirror_assets = watched;
         let r = Renderer {
             gpu,
             swapchain,
@@ -353,11 +605,27 @@ impl Renderer {
             finalize_items,
             probe_pipe,
             draw,
+            ui,
+            proc,
+            gjobs: None,
+            gcol,
+            gcol_ids: 0,
+            started: Instant::now(),
+            last_frame: Instant::now(),
+            tex_layout,
+            tex_pool,
+            tex_set,
+            sampler,
+            textures: Vec::new(),
+            tex_epoch: None,
             assets,
             probe,
             capture,
             frames,
             mirror,
+            mirror_comps,
+            mirror_assets,
+            gjob_pipes: Vec::new(),
             transform,
             renderable,
             max_items,
@@ -371,7 +639,7 @@ impl Renderer {
             r.write_set(k);
         }
         eprintln!(
-            "se-render: {} (validation {}), mirror memory {}, scene shader {compile_ms:.0} ms, draws <= {}",
+            "se-render: {} (validation {}), mirror memory {}, scene shader {compile_ms:.0} ms, meshlets <= {} per frame",
             r.gpu.name,
             if r.gpu.validation { "on" } else { "off" },
             if r.frames[0].mirror.device_local {
@@ -393,7 +661,24 @@ impl Renderer {
 
     fn write_set(&self, k: usize) {
         let f = &self.frames[k];
-        let bufs = [&f.mirror, &f.view, &f.draws, &f.indirect, &self.probe, &f.items];
+        let bufs = [
+            &f.mirror,
+            &f.view,
+            &f.draws,
+            &f.indirect,
+            &self.probe,
+            &f.items,
+            &f.ui_view,
+            &f.ui_elems,
+            &f.ui_quads,
+            &f.ui_args,
+            &f.proc_view,
+            &f.proc_items,
+            &f.proc_args,
+            &self.gcol[k],
+            &f.job_params,
+            &self.gcol[(k + 1) % FRAMES],
+        ];
         let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
             bufs.iter().map(|b| [vk::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: vk::WHOLE_SIZE }]).collect();
         let writes: Vec<_> = infos
@@ -416,14 +701,27 @@ impl Renderer {
         unsafe { d.wait_for_fences(&[self.frames[k].fence], true, u64::MAX).map_err(|e| format!("{e:?}"))? };
         let fr = &mut self.frames[k];
         let stats = if fr.used {
-            let w = unsafe { std::slice::from_raw_parts(fr.stats.ptr as *const u32, INDIRECT_WORDS) };
+            let w = unsafe { std::slice::from_raw_parts(fr.stats.ptr as *const u32, STATS_WORDS) };
             fr.wanted = w[8];
+            fr.ui_wanted = w[INDIRECT_WORDS + 1];
+            fr.proc_wanted = w[INDIRECT_WORDS + 2];
             let mut ts = [0u64; 2];
             let gpu_ms = match unsafe { d.get_query_pool_results(fr.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64) } {
                 Ok(()) => ts[1].wrapping_sub(ts[0]) as f64 * self.gpu.timestamp_period as f64 * 1e-6,
                 Err(_) => 0.0,
             };
-            Some(GpuStats { dispatched: w[7], visible: w[3], meshlets_in: w[4], meshlets_drawn: w[5], triangles: w[6], gpu_ms })
+            Some(GpuStats {
+                dispatched: w[7],
+                visible: w[3],
+                meshlets_in: w[4],
+                meshlets_drawn: w[5],
+                triangles: w[6],
+                ui_elements: w[INDIRECT_WORDS].min(UI_MAX_ELEMS as u32),
+                ui_quads: w[INDIRECT_WORDS + 1],
+                proc_tiles: w[INDIRECT_WORDS + 2],
+                proc_triangles: w[INDIRECT_WORDS + 3],
+                gpu_ms,
+            })
         } else {
             None
         };
@@ -451,11 +749,325 @@ impl Renderer {
             fr.items = self.gpu.buffer(items.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
             changed = true;
         }
+        // UI quads: what the last frame in this slot wanted (it dropped the rest), with headroom
+        let quads = (fr.ui_wanted as u64 + fr.ui_wanted as u64 / 2).max(1024) * UI_QUAD_BYTES;
+        if fr.ui_quads.size < quads {
+            self.gpu.destroy_buffer(&fr.ui_quads);
+            fr.ui_quads = self.gpu.buffer(quads.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
+            changed = true;
+        }
+        // procedural tiles: what the last frame wanted, with headroom, at most one mesh dispatch
+        let tiles = ((fr.proc_wanted as u64 + fr.proc_wanted as u64 / 2).max(1024)).min(self.max_items as u64) * 8;
+        if fr.proc_items.size < tiles {
+            self.gpu.destroy_buffer(&fr.proc_items);
+            fr.proc_items = self.gpu.buffer(tiles.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
+            changed = true;
+        }
         if changed {
             self.mirror.invalidate_copy(k);
             self.write_set(k);
         }
         Ok(stats)
+    }
+
+    /// Loads the module's GPU jobs (spec 12 §3): compiles them, mirrors what they read and keeps
+    /// columns for the components they write. `phases` orders them (the project's pipeline).
+    pub fn load_gpu_jobs(&mut self, rt: &Runtime, phases: &[String], out_dir: &std::path::Path) -> Result<(), String> {
+        let set = rt.executor().gpu_jobs().clone();
+        if set.is_empty() {
+            return Ok(());
+        }
+        let f = rt.fabric();
+        let code = gpujobs::compile(&set, out_dir)?;
+        let jobs = GpuJobs::new(&set, f, phases);
+        let d = &self.gpu.device;
+        let module =
+            unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("{e:?}"))? };
+        let mut pipes = Vec::new();
+        for j in &set.jobs {
+            let name = std::ffi::CString::new(j.entry.clone()).unwrap();
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(&name);
+            let p = unsafe {
+                d.create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)],
+                    None,
+                )
+                .map(|p| p[0])
+                .map_err(|(_, e)| format!("GPU job {}: {e:?}", j.name))?
+            };
+            pipes.push(p);
+        }
+        unsafe { d.destroy_shader_module(module, None) };
+        // mirror what GPU jobs read and the structure of what they write
+        let mut comps = self.mirror_comps.clone();
+        comps.extend(set.mirrored.iter().chain(&set.resident).copied().filter(|c| !self.mirror_comps.contains(c)));
+        let watched = std::mem::take(&mut self.mirror_assets);
+        self.mirror = Mirror::new(f, &comps, FRAMES);
+        self.mirror.watch_assets(&watched);
+        self.mirror_assets = watched;
+        self.mirror_comps = comps;
+        self.gjob_pipes = pipes;
+        self.gjobs = Some(jobs);
+        self.gcol_ids = 0;
+        self.ensure_gcol(f)?;
+        Ok(())
+    }
+
+    /// Sets a uniform of a GPU job (`name` as the job's parameter) from its 32-bit words.
+    pub fn set_gpu_uniform(&mut self, job: &str, name: &str, words: &[u32]) -> Result<(), String> {
+        let g = self.gjobs.as_mut().ok_or("no GPU jobs loaded")?;
+        let ji = g.set.jobs.iter().position(|j| j.name == job).ok_or_else(|| format!("no GPU job \"{job}\""))?;
+        let mut at = 0usize;
+        for u in &g.set.jobs[ji].uniforms {
+            if u.name == name {
+                if words.len() != u.words as usize {
+                    return Err(format!("GPU job {job}: uniform {name} is {} words", u.words));
+                }
+                g.uniforms[ji][at..at + words.len()].copy_from_slice(words);
+                return Ok(());
+            }
+            at += u.words as usize;
+        }
+        Err(format!("GPU job {job} has no uniform {name}"))
+    }
+
+    /// Grows the GPU-resident columns to the fabric's id range, keeping their values.
+    fn ensure_gcol(&mut self, f: &Fabric) -> Result<(), String> {
+        let Some(g) = &self.gjobs else { return Ok(()) };
+        let ids = f.id_page_end() << PAGE_BITS;
+        if ids <= self.gcol_ids && self.gcol[0].size >= 4 * g.col_words(self.gcol_ids) {
+            return Ok(());
+        }
+        let cap = ids.max(1024).next_power_of_two();
+        self.wait_idle();
+        let ssbo = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let old_ids = self.gcol_ids;
+        for slot in 0..FRAMES {
+            let new = self.gpu.buffer(
+                (4 * g.col_words(cap)).max(64),
+                ssbo | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                Mem::Device,
+            )?;
+            let (old, d) = (&self.gcol[slot], &self.gpu.device);
+            let copies: Vec<vk::BufferCopy> = g
+                .cols
+                .iter()
+                .filter(|_| old_ids > 0)
+                .map(|c| vk::BufferCopy {
+                    src_offset: 4 * g.col_base(c.comp, old_ids).unwrap() as u64,
+                    dst_offset: 4 * g.col_base(c.comp, cap).unwrap() as u64,
+                    size: 4 * c.words as u64 * old_ids as u64,
+                })
+                .collect();
+            self.gpu.one_shot(|cmd| unsafe {
+                d.cmd_fill_buffer(cmd, new.buffer, 0, vk::WHOLE_SIZE, 0);
+                gpu::memory_barrier(
+                    d,
+                    cmd,
+                    (vk::PipelineStageFlags2::CLEAR, vk::AccessFlags2::TRANSFER_WRITE),
+                    (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
+                );
+                if !copies.is_empty() {
+                    d.cmd_copy_buffer(cmd, old.buffer, new.buffer, &copies);
+                }
+            })?;
+            self.gpu.destroy_buffer(&self.gcol[slot]);
+            self.gcol[slot] = new;
+        }
+        self.gcol_ids = cap;
+        for k in 0..FRAMES {
+            self.write_set(k);
+        }
+        Ok(())
+    }
+
+    /// The value of GPU-resident component `comp` (written by GPU jobs) of instance `id`, copied
+    /// back after the GPU finished every submitted frame: for tests and tools (spec 12 §2).
+    pub fn read_gpu(&mut self, rt: &Runtime, comp: u32, id: u32) -> Option<Vec<u8>> {
+        let g = self.gjobs.as_ref()?;
+        let f = rt.fabric();
+        if id >= self.gcol_ids || !f.has(id, comp) {
+            return None;
+        }
+        let stride = f.schema().c_stride(comp) as u64;
+        let words = g.cols.iter().find(|c| c.comp == comp)?.words as u64;
+        let src = 4 * (g.col_base(comp, self.gcol_ids)? as u64 + id as u64 * words);
+        self.wait_idle();
+        let rb = self.gpu.buffer(stride.max(16), vk::BufferUsageFlags::TRANSFER_DST, Mem::Readback).ok()?;
+        // the copy of the last rendered frame
+        let last = (self.frame + FRAMES as u64 - 1) as usize % FRAMES;
+        let (d, gcol) = (&self.gpu.device, self.gcol[last].buffer);
+        self.gpu
+            .one_shot(|cmd| unsafe {
+                d.cmd_copy_buffer(cmd, gcol, rb.buffer, &[vk::BufferCopy { src_offset: src, dst_offset: 0, size: stride }]);
+                gpu::memory_barrier(
+                    d,
+                    cmd,
+                    (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
+                    (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
+                );
+            })
+            .ok()?;
+        let out = unsafe { std::slice::from_raw_parts(rb.ptr, stride as usize) }.to_vec();
+        self.gpu.destroy_buffer(&rb);
+        Some(out)
+    }
+
+    /// Writes this frame's GPU job parameter blocks (growing their buffer).
+    fn write_job_blocks(&mut self, f: &Fabric, k: usize, cam: &Camera) -> Result<(), String> {
+        if self.gjobs.is_none() {
+            return Ok(());
+        }
+        self.ensure_gcol(f)?;
+        let need = 4 * self.gjobs.as_ref().unwrap().block_words(f) as u64;
+        if self.frames[k].job_params.size < need {
+            self.wait_idle();
+            self.gpu.destroy_buffer(&self.frames[k].job_params);
+            self.frames[k].job_params = self.gpu.buffer(need.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Upload)?;
+            self.write_set(k);
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        let (vp, _) = view_projection(cam, self.extent.width as f32 / self.extent.height.max(1) as f32);
+        let mut view = [0u32; 24];
+        view[..5].copy_from_slice(&[
+            (self.extent.width as f32).to_bits(),
+            (self.extent.height as f32).to_bits(),
+            now.duration_since(self.started).as_secs_f32().to_bits(),
+            dt.to_bits(),
+            self.frame as u32,
+        ]);
+        for (r, row) in vp.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                view[8 + 4 * r + c] = v.to_bits();
+            }
+        }
+        let fr = &self.frames[k];
+        let (ptr, cap) = (fr.job_params.ptr as *mut u32, (fr.job_params.size / 4) as usize);
+        let ids = self.gcol_ids;
+        unsafe { self.gjobs.as_mut().unwrap().write_blocks(f, ptr, cap, ids, view) };
+        Ok(())
+    }
+
+    /// Uploads the texture assets again when their blobs changed (bindless at their ids). Waits
+    /// for the GPU: textures change at load time and on rare host edits.
+    fn sync_textures(&mut self, f: &Fabric) -> Result<(), String> {
+        let (tt, tp) = (self.assets.texture, self.assets.texture_pixels);
+        let epoch = (f.stream_epoch(tt), f.stream_epoch(tp));
+        if self.tex_epoch == Some(epoch) {
+            return Ok(());
+        }
+        self.wait_idle();
+        let n = f.asset_count(tt).min(MAX_TEXTURES);
+        self.textures.resize_with(self.textures.len().max(n as usize), || None);
+        for id in 0..n {
+            let Some(rec) = texture_record(f, id) else { continue };
+            let Some(px) = f.asset(tp, rec.pixels) else { continue };
+            if px.len() != rec.width as usize * rec.height as usize * 4 || rec.width == 0 || rec.height == 0 {
+                continue;
+            }
+            let format = if rec.format == TEXTURE_RGBA8_SRGB { vk::Format::R8G8B8A8_SRGB } else { vk::Format::R8G8B8A8_UNORM };
+            let extent = vk::Extent2D { width: rec.width, height: rec.height };
+            let slot = &mut self.textures[id as usize];
+            match slot {
+                Some(img) if img.extent == extent && img.format == format => self.gpu.upload_image(img, px)?,
+                _ => {
+                    if let Some(old) = slot.take() {
+                        self.gpu.destroy_image(&old);
+                    }
+                    let img = self.gpu.sampled_image(extent, format, px)?;
+                    let info = [vk::DescriptorImageInfo {
+                        sampler: self.sampler,
+                        image_view: img.view,
+                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    }];
+                    let write = vk::WriteDescriptorSet::default()
+                        .dst_set(self.tex_set)
+                        .dst_binding(0)
+                        .dst_array_element(id)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&info);
+                    unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+                    *slot = Some(img);
+                }
+            }
+        }
+        self.tex_epoch = Some(epoch);
+        Ok(())
+    }
+
+    /// The UI view and the id pages holding UI elements (written after it): the gather pass walks
+    /// those pages only, not every id of the fabric.
+    fn write_ui_view(&self, f: &Fabric, ui: &UiPass, k: usize) -> u32 {
+        let lv = f.lookup_view().expect("mirrorable arena");
+        let ids = f.id_page_end() << PAGE_BITS;
+        let pages = self.frames[k].ui_view.ptr.wrapping_add(std::mem::size_of::<UiView>()) as *mut u32;
+        let mut page_count = 0usize;
+        for page in 0..f.id_page_end() {
+            if page_count < UI_MAX_PAGES && f.page_loc(ui.comps[0], page).is_some() {
+                unsafe { pages.add(page_count).write_unaligned(page) };
+                page_count += 1;
+            }
+        }
+        let l1 = |c: u32| if c == u32::MAX { 0 } else { f.stream_l1(c) };
+        let view = UiView {
+            screen: [self.extent.width as f32, self.extent.height as f32],
+            id_end: ids,
+            shift: lv.block_shift,
+            layout_l1: l1(ui.comps[0]),
+            style_l1: l1(ui.comps[1]),
+            text_l1: l1(ui.comps[2]),
+            icon_l1: l1(ui.comps[3]),
+            image_l1: l1(ui.comps[4]),
+            atlas_ix: f.asset_index(self.assets.sdf_atlas),
+            glyph_ix: f.asset_index(self.assets.sdf_glyph),
+            kerning_ix: f.asset_index(self.assets.sdf_kerning),
+            page_count: page_count as u32,
+            max_quads: (self.frames[k].ui_quads.size / UI_QUAD_BYTES) as u32,
+            atlas_count: f.asset_count(self.assets.sdf_atlas),
+            layout_col: self.gjobs.as_ref().and_then(|g| g.col_base(ui.comps[0], self.gcol_ids)).unwrap_or(u32::MAX),
+            layout_words: (f.schema().c_stride(ui.comps[0]) as u32).div_ceil(4),
+            pad: [0; 3],
+        };
+        unsafe { (self.frames[k].ui_view.ptr as *mut UiView).write_unaligned(view) };
+        page_count as u32
+    }
+
+    /// The procedural view and the pages holding Procedural (after it); returns the page count.
+    fn write_proc_view(&self, f: &Fabric, p: &ProcPass, view: &View, k: usize) -> u32 {
+        let lv = f.lookup_view().expect("mirrorable arena");
+        let fr = &self.frames[k];
+        let pages = fr.proc_view.ptr.wrapping_add(std::mem::size_of::<ProcView>()) as *mut u32;
+        let mut n = 0usize;
+        for page in 0..f.id_page_end() {
+            if n < PROC_MAX_PAGES && f.page_loc(p.comp, page).is_some() {
+                unsafe { pages.add(n).write_unaligned(page) };
+                n += 1;
+            }
+        }
+        let col = self.gjobs.as_ref().and_then(|g| g.col_base(p.comp, self.gcol_ids));
+        let pv = ProcView {
+            vp: view.vp,
+            planes: view.planes,
+            camera: view.camera,
+            light: view.light,
+            shift: lv.block_shift,
+            transform_l1: view.transform_l1,
+            renderable_l1: view.renderable_l1,
+            proc_l1: f.stream_l1(p.comp),
+            proc_col: col.unwrap_or(u32::MAX),
+            proc_words: (f.schema().c_stride(p.comp) as u32).div_ceil(4),
+            page_count: n as u32,
+            item_capacity: ((fr.proc_items.size / 8) as u32).min(self.max_items),
+            lod_scale: view.lod_scale,
+            lod_px: view.lod_px,
+            flags: self.stats as u32,
+            pad: 0,
+        };
+        unsafe { (fr.proc_view.ptr as *mut ProcView).write_unaligned(pv) };
+        n as u32
     }
 
     fn view_for(&self, f: &Fabric, cam: &Camera, k: usize) -> View {
@@ -508,6 +1120,8 @@ impl Renderer {
         if self.need_recreate {
             self.recreate_swapchain()?;
         }
+        self.sync_textures(rt.fabric())?;
+        self.write_job_blocks(rt.fabric(), k, cam)?;
         // ---- mirror + view ------------------------------------------------------------------------
         let (f, ex) = rt.parts_mut();
         let fr = &self.frames[k];
@@ -515,6 +1129,8 @@ impl Renderer {
         let upload_ms = t0.elapsed().as_secs_f64() * 1e3;
         let view = self.view_for(f, cam, k);
         unsafe { (self.frames[k].view.ptr as *mut View).write_unaligned(view) };
+        let ui_pages = self.ui.as_ref().map_or(0, |ui| self.write_ui_view(f, ui, k));
+        let proc_pages = self.proc.as_ref().map_or(0, |p| self.write_proc_view(f, p, &view, k));
 
         // ---- acquire --------------------------------------------------------------------------------
         let d = &self.gpu.device;
@@ -539,7 +1155,7 @@ impl Renderer {
         let acquire_ms = t_acquire.elapsed().as_secs_f64() * 1e3;
         unsafe { d.reset_fences(&[fr.fence]).map_err(|e| format!("{e:?}"))? };
         let capture = self.frames[k].captured;
-        self.record(k, &view, image_index, capture);
+        self.record(k, &view, [ui_pages, proc_pages], image_index, capture);
         let fr = &mut self.frames[k];
         fr.used = true;
         unsafe {
@@ -577,7 +1193,7 @@ impl Renderer {
         Ok(FrameReport { frame: self.frame - 1, upload, cpu_ms, upload_ms, wait_ms: wait_ms + acquire_ms, gpu: gpu_stats })
     }
 
-    fn record(&self, k: usize, view: &View, image_index: Option<usize>, capture: bool) {
+    fn record(&self, k: usize, view: &View, [ui_pages, proc_pages]: [u32; 2], image_index: Option<usize>, capture: bool) {
         use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
         let d = &self.gpu.device;
         let fr = &self.frames[k];
@@ -596,17 +1212,49 @@ impl Renderer {
             d.cmd_write_timestamp2(cmd, S::TOP_OF_PIPE, fr.queries, 0);
             // indirect = empty grids, stats and counts zeroed
             d.cmd_update_buffer(cmd, fr.indirect.buffer, 0, as_bytes(&INDIRECT_INIT));
+            if self.ui.is_some() {
+                d.cmd_update_buffer(cmd, fr.ui_args.buffer, 0, as_bytes(&UI_ARGS));
+            }
+            if self.proc.is_some() {
+                d.cmd_update_buffer(cmd, fr.proc_args.buffer, 0, as_bytes(&PROC_ARGS));
+            }
             gpu::memory_barrier(
                 d,
                 cmd,
                 (S::COPY, A::TRANSFER_WRITE),
                 (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
             );
+            // GPU jobs (spec 12 §3), in order: they write this slot's column copy, which the
+            // frame two back (finished: the slot's fence) read last
+            if let Some(g) = &self.gjobs {
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[fr.set, self.tex_set], &[]);
+                for &ji in &g.order {
+                    let (base, pages) = g.blocks[ji];
+                    if pages == 0 {
+                        continue;
+                    }
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.gjob_pipes[ji]);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &base.to_ne_bytes());
+                    d.cmd_dispatch(cmd, pages * 4, 1, 1);
+                    gpu::memory_barrier(
+                        d,
+                        cmd,
+                        (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
+                        (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
+                    );
+                }
+                gpu::memory_barrier(
+                    d,
+                    cmd,
+                    (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
+                    (S::COMPUTE_SHADER | S::MESH_SHADER_EXT | S::VERTEX_SHADER | S::FRAGMENT_SHADER, A::SHADER_STORAGE_READ),
+                );
+            }
             // instance cull
             let groups = view.id_end.div_ceil(64);
             let gx = groups.min(65535);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.cull);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[fr.set], &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[fr.set, self.tex_set], &[]);
             if groups > 0 {
                 d.cmd_dispatch(cmd, gx, groups.div_ceil(gx), 1);
             }
@@ -635,6 +1283,56 @@ impl Renderer {
                 compute_w,
                 (S::DRAW_INDIRECT | S::MESH_SHADER_EXT, A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
             );
+            // procedural shapes: cull, tiles -> the mesh grid
+            if let Some(p) = &self.proc {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.cull);
+                if proc_pages > 0 {
+                    d.cmd_dispatch(cmd, proc_pages * 4, 1, 1);
+                }
+                gpu::memory_barrier(d, cmd, compute_w, compute_rw);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.finalize);
+                d.cmd_dispatch(cmd, 1, 1, 1);
+                gpu::memory_barrier(
+                    d,
+                    cmd,
+                    compute_w,
+                    (S::DRAW_INDIRECT | S::MESH_SHADER_EXT, A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ),
+                );
+            }
+            // UI: gather visible elements, sort them by draw key, emit their quads
+            if let Some(ui) = &self.ui {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, ui.gather);
+                if ui_pages > 0 {
+                    d.cmd_dispatch(cmd, ui_pages * 4, 1, 1);
+                }
+                gpu::memory_barrier(d, cmd, compute_w, compute_rw);
+                // sort: chunks, merge levels, the quad prefix sum
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, ui.local_sort);
+                d.cmd_dispatch(cmd, (UI_MAX_ELEMS / UI_SORT_CHUNK) as u32, 1, 1);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, ui.merge);
+                for level in 0..UI_MERGE_LEVELS {
+                    gpu::memory_barrier(d, cmd, compute_w, compute_rw);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &level.to_ne_bytes());
+                    d.cmd_dispatch(cmd, (UI_MAX_ELEMS / 64) as u32, 1, 1);
+                }
+                gpu::memory_barrier(d, cmd, compute_w, compute_rw);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, ui.scan);
+                d.cmd_dispatch(cmd, 1, 1, 1);
+                gpu::memory_barrier(
+                    d,
+                    cmd,
+                    compute_w,
+                    (S::DRAW_INDIRECT | S::COMPUTE_SHADER, A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
+                );
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, ui.emit);
+                d.cmd_dispatch_indirect(cmd, fr.ui_args.buffer, UI_ARG_GRID);
+                gpu::memory_barrier(
+                    d,
+                    cmd,
+                    compute_w,
+                    (S::DRAW_INDIRECT | S::VERTEX_SHADER | S::FRAGMENT_SHADER, A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ),
+                );
+            }
             // meshlet draw
             gpu::barrier(
                 d,
@@ -684,8 +1382,19 @@ impl Renderer {
             );
             d.cmd_set_scissor(cmd, 0, &[area]);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.draw);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[fr.set], &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[fr.set, self.tex_set], &[]);
             self.gpu.mesh_fn.cmd_draw_mesh_tasks_indirect(cmd, fr.indirect.buffer, MESH_GRID_OFFSET, 1, 12);
+            if let Some(p) = &self.proc {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p.draw);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[fr.set, self.tex_set], &[]);
+                self.gpu.mesh_fn.cmd_draw_mesh_tasks_indirect(cmd, fr.proc_args.buffer, 0, 1, 12);
+            }
+            // UI over the scene: one instance per quad, back to front
+            if let Some(ui) = &self.ui {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, ui.draw);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[fr.set, self.tex_set], &[]);
+                d.cmd_draw_indirect(cmd, fr.ui_args.buffer, UI_ARG_DRAW, 1, 16);
+            }
             d.cmd_end_rendering(cmd);
             // stats readback
             gpu::memory_barrier(d, cmd, (S::COMPUTE_SHADER | S::MESH_SHADER_EXT, A::SHADER_STORAGE_WRITE), (S::COPY, A::TRANSFER_READ));
@@ -695,6 +1404,23 @@ impl Renderer {
                 fr.stats.buffer,
                 &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 * INDIRECT_WORDS as u64 }],
             );
+            if self.ui.is_some() {
+                d.cmd_copy_buffer(
+                    cmd,
+                    fr.ui_args.buffer,
+                    fr.stats.buffer,
+                    &[vk::BufferCopy { src_offset: 0, dst_offset: 4 * INDIRECT_WORDS as u64, size: 8 }],
+                );
+            }
+            if self.proc.is_some() {
+                // tiles wanted, triangles
+                d.cmd_copy_buffer(
+                    cmd,
+                    fr.proc_args.buffer,
+                    fr.stats.buffer,
+                    &[vk::BufferCopy { src_offset: 16, dst_offset: 4 * (INDIRECT_WORDS as u64 + 2), size: 8 }],
+                );
+            }
             let after = (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE);
             let xfer = (L::TRANSFER_SRC_OPTIMAL, S::COPY, A::TRANSFER_READ);
             if capture {
@@ -765,11 +1491,11 @@ impl Renderer {
             (fr.view.ptr as *mut View).write_unaligned(view);
             std::ptr::write_bytes(self.probe.ptr, 0, need as usize);
         }
-        let (set, pipe, layout) = (fr.set, self.probe_pipe, self.layout);
+        let (set, tex_set, pipe, layout) = (fr.set, self.tex_set, self.probe_pipe, self.layout);
         let d = &self.gpu.device;
         self.gpu.one_shot(|cmd| unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set, tex_set], &[]);
             let groups = view.id_end.div_ceil(64);
             let gx = groups.min(65535);
             if groups > 0 {
@@ -846,11 +1572,29 @@ impl Drop for Renderer {
                 g.device.destroy_fence(f.fence, None);
                 g.device.destroy_semaphore(f.image_ready, None);
                 g.device.destroy_query_pool(f.queries, None);
-                for b in [&f.mirror, &f.view, &f.draws, &f.items, &f.indirect, &f.stats] {
+                for b in [
+                    &f.mirror,
+                    &f.view,
+                    &f.draws,
+                    &f.items,
+                    &f.indirect,
+                    &f.stats,
+                    &f.ui_view,
+                    &f.ui_elems,
+                    &f.ui_quads,
+                    &f.ui_args,
+                    &f.proc_view,
+                    &f.proc_items,
+                    &f.proc_args,
+                    &f.job_params,
+                ] {
                     g.destroy_buffer(b);
                 }
             }
-            for b in [&self.probe, &self.capture] {
+            for p in &self.gjob_pipes {
+                g.device.destroy_pipeline(*p, None);
+            }
+            for b in [&self.probe, &self.capture, &self.gcol[0], &self.gcol[1]] {
                 g.destroy_buffer(b);
             }
             g.device.destroy_pipeline(self.cull, None);
@@ -859,6 +1603,22 @@ impl Drop for Renderer {
             g.device.destroy_pipeline(self.finalize_items, None);
             g.device.destroy_pipeline(self.probe_pipe, None);
             g.device.destroy_pipeline(self.draw, None);
+            if let Some(ui) = &self.ui {
+                for p in [ui.gather, ui.local_sort, ui.merge, ui.scan, ui.emit, ui.draw] {
+                    g.device.destroy_pipeline(p, None);
+                }
+            }
+            if let Some(pp) = &self.proc {
+                for p in [pp.cull, pp.finalize, pp.draw] {
+                    g.device.destroy_pipeline(p, None);
+                }
+            }
+            for img in self.textures.iter().flatten() {
+                g.destroy_image(img);
+            }
+            g.device.destroy_sampler(self.sampler, None);
+            g.device.destroy_descriptor_pool(self.tex_pool, None);
+            g.device.destroy_descriptor_set_layout(self.tex_layout, None);
             g.device.destroy_pipeline_layout(self.layout, None);
             g.device.destroy_descriptor_pool(self.desc_pool, None);
             g.device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -878,10 +1638,12 @@ fn create_draw_pipeline(
     module: vk::ShaderModule,
     layout: vk::PipelineLayout,
     format: vk::Format,
+    mesh: &std::ffi::CStr,
+    frag: &std::ffi::CStr,
 ) -> Result<vk::Pipeline, String> {
     let stages = [
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::MESH_EXT).module(module).name(c"meshMain"),
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(module).name(c"fragMain"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::MESH_EXT).module(module).name(mesh),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(module).name(frag),
     ];
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
@@ -914,6 +1676,58 @@ fn create_draw_pipeline(
         d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
             .map(|p| p[0])
             .map_err(|(_, e)| format!("mesh pipeline: {e:?}"))
+    }
+}
+
+/// The UI pass's draw: no vertex input (quads from the instance index), premultiplied alpha
+/// blending, no depth test or culling; inside the scene's rendering pass (same formats).
+fn create_ui_pipeline(
+    d: &ash::Device,
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    format: vk::Format,
+) -> Result<vk::Pipeline, String> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(module).name(c"uiVertexMain"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(module).name(c"uiFragMain"),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::ONE)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let formats = [format];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(DEPTH);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .push_next(&mut rendering)
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout);
+    unsafe {
+        d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map(|p| p[0]).map_err(|(_, e)| format!("UI pipeline: {e:?}"))
     }
 }
 

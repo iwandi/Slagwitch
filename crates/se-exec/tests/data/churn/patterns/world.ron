@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "emitter": (components: ["Transform", "Emitter"]),
+    "spark": (id_pool: (extent_pages: 4), components: ["Transform", "Velocity", "Life"]),
+})

@@ -18,6 +18,8 @@
 //! `prepare` (main thread) builds a job's batch list; `dispatch_batch` (any thread) runs one
 //! batch. `run` does both on the calling thread. Parallel frames: `runtime`, `plan`, `pool`.
 pub mod clock;
+pub mod game;
+pub mod pacing;
 pub mod plan;
 pub mod pool;
 pub mod runtime;
@@ -268,7 +270,17 @@ impl Entry {
     /// Writes `bytes` at uniform `path` (`"param"` or `"param.field"`).
     fn set_uniform(&mut self, path: &str, bytes: &[u8]) -> Result<(), ExecError> {
         let (p, field) = path.split_once('.').map_or((path, None), |(a, b)| (a, Some(b)));
-        let pl = self.layout.params.get(&format!("u_{p}")).ok_or_else(|| ExecError::UnknownUniform(path.into()))?;
+        // parameters are reflected as `u_<name>`: build the key on the stack (per-frame callers
+        // such as input and tuning must not allocate)
+        let mut key = [0u8; 128];
+        let pl = if p.len() + 2 <= key.len() {
+            key[..2].copy_from_slice(b"u_");
+            key[2..2 + p.len()].copy_from_slice(p.as_bytes());
+            self.layout.params.get(std::str::from_utf8(&key[..2 + p.len()]).unwrap())
+        } else {
+            self.layout.params.get(&format!("u_{p}"))
+        };
+        let pl = pl.ok_or_else(|| ExecError::UnknownUniform(path.into()))?;
         let off = match field {
             Some(f) => *pl.fields.get(f).ok_or_else(|| ExecError::UnknownUniform(path.into()))?,
             None => pl.offset,
@@ -595,6 +607,8 @@ struct DomainIndex {
     /// `Fabric::epoch_of(deps)` of the last build: the indexed components' streams.
     built_epoch: Option<u64>,
     deps: Vec<u32>,
+    /// Instances carrying this (tag) component are left out: inactive pooled instances (spec 10 §6.2).
+    exclude: Option<u32>,
     built_tick: u32,
     /// Per-worker radix histograms (parallel sort).
     hist: Vec<[usize; 256]>,
@@ -634,7 +648,7 @@ impl<'a, T> SyncRef<'a, T> {
 }
 
 /// Gathers the present key slots of `pages` (in id order) into `part`.
-fn gather_pages(info: &se_slang::DomainInfo, inv: f32, f: &Fabric, pages: &[u32], part: &mut Part) {
+fn gather_pages(info: &se_slang::DomainInfo, inv: f32, f: &Fabric, pages: &[u32], exclude: Option<u32>, part: &mut Part) {
     let dims = info.dims as usize;
     let nf = info.fields.len().min(16);
     let mut bases: [(*const u8, *const u64); 16] = [(std::ptr::null(), std::ptr::null()); 16];
@@ -659,8 +673,17 @@ fn gather_pages(info: &se_slang::DomainInfo, inv: f32, f: &Fabric, pages: &[u32]
         if key_base.is_null() {
             continue;
         }
+        let skip = exclude.and_then(|c| match f.page_loc(c, page) {
+            Some(PageLoc::Linear { block, slot }) => Some(unsafe { f.presence_raw(block).add(slot as usize / 64) }),
+            _ => None,
+        });
         for bit in 0..PAGE as usize {
             if unsafe { *key_bits.add(bit / 64) } >> (bit % 64) & 1 == 0 {
+                continue;
+            }
+            if let Some(sk) = skip
+                && unsafe { *sk.add(bit / 64) } >> (bit % 64) & 1 == 1
+            {
                 continue;
             }
             let id = page << PAGE_BITS | bit as u32;
@@ -730,6 +753,7 @@ impl DomainIndex {
         deps.dedup();
         DomainIndex {
             deps,
+            exclude: None,
             inv: 1.0 / info.cell_size,
             info,
             cells: Vec::new(),
@@ -964,11 +988,11 @@ impl DomainIndex {
             p.entries.clear();
             p.tmp.iter_mut().for_each(Bytes::clear);
         }
-        let (info, inv, pages, parts, fr) = (&self.info, self.inv, &self.pages, &self.parts, SyncRef(f));
+        let (info, inv, pages, parts, fr, exclude) = (&self.info, self.inv, &self.pages, &self.parts, SyncRef(f), self.exclude);
         let gather = |w: usize| {
             if w < t {
                 let mut part = parts[w].lock().unwrap();
-                gather_pages(info, inv, fr.get(), &pages[w * np / t..(w + 1) * np / t], &mut part);
+                gather_pages(info, inv, fr.get(), &pages[w * np / t..(w + 1) * np / t], exclude, &mut part);
             }
         };
         match par {
@@ -978,6 +1002,11 @@ impl DomainIndex {
         let t1 = std::time::Instant::now();
         self.sort(t, par);
         let t2 = std::time::Instant::now();
+        // entry of every id: clear the previous build's (before its id list goes), the scatter sets
+        // the new ones; an id left out this time (e.g. an inactive pool member) must not keep one
+        for &id in &self.ids {
+            self.pos[id as usize] = u32::MAX;
+        }
         self.ids.clear();
         self.cells.clear();
         let n = self.entries.len();
@@ -991,10 +1020,6 @@ impl DomainIndex {
         for part in &self.parts[..t] {
             let p = part.lock().unwrap();
             self.srcs.extend(p.tmp.iter().take(nf).map(|b| b.as_slice().as_ptr() as usize));
-        }
-        // entry of every id: clear the previous build's, the scatter sets the new ones
-        for &id in &self.ids {
-            self.pos[id as usize] = u32::MAX;
         }
         let id_end = (f.id_page_end() << PAGE_BITS) as usize;
         if self.pos.len() < id_end {
@@ -1078,6 +1103,12 @@ pub enum WorldCommand {
     /// Set a clock's scale or pause it, from the next frame on (spec 09 §3, TQ1).
     ClockScale(u32, f32),
     ClockPause(u32, bool),
+    /// Spawn one instance from template `t` (spec 10 §5.1); numbered with `Spawn`.
+    SpawnTemplate(u32),
+    /// Set one field (`comp << 16 | field index`) to the value at `payload` (words), after spawns.
+    Set(se_fabric::Handle, u32, (u32, u32)),
+    /// Attach child to parent under relation `r` (spec 10 §8.2); `Detach` when the parent is NULL.
+    Attach(se_fabric::Handle, se_fabric::Handle, u32),
 }
 
 /// Id of provisional handles (`WorldCommands.spawn`, fabric.slang `FAB_PROVISIONAL_ID`).
@@ -1114,6 +1145,8 @@ struct ExecJob {
     scratch: Scratch,
     /// `Fabric::epoch_of(deps)` the segments were built at.
     built_epoch: Option<u64>,
+    /// Segment rebuilds so far (diagnostics: structural churn elsewhere must not rebuild a job).
+    rebuilds: u32,
     /// Streams the segments, bindings and coloring depend on: required, excluded, Lookup and
     /// RWLookup components and the core streams.
     deps: Vec<u32>,
@@ -1377,6 +1410,8 @@ struct Scratch {
     lookup: Vec<bool>,                // per required component: Lookup1 on the current page
     prev: Vec<(BlockRef, u32)>,       // per column component, previous page (linear segment)
     iprev: Vec<BlockRef>,             // per column component, current indexed segment
+    iseg_ends: Vec<usize>,            // uncolored jobs: indexed segment count per pass (one pass)
+    batch_starts: Vec<u32>,           // uncolored jobs: first batch per pass
 }
 
 /// Per-run statistics.
@@ -1429,6 +1464,8 @@ fn close_indexed(s: &mut Scratch, open: &mut bool, cols_start: usize) {
 
 pub struct Executor {
     jobs: Vec<ExecJob>,
+    /// `[GpuJob]` jobs of the module (spec 12): the renderer runs them.
+    gpu_jobs: se_slang::GpuJobSet,
     /// One stream per command type some job buffers or consumes, ordered by command id.
     streams: Vec<CommandStream>,
     command_names: Vec<(u32, String)>,
@@ -1437,6 +1474,8 @@ pub struct Executor {
     tick: u32,
     /// Payload words of the WorldCommands gathered at the last sync point.
     payload: Vec<u32>,
+    /// `gather_world` scratch: (record offset, spawn number) of one segment's spawns.
+    seg_spawns: Vec<(u32, u32)>,
     /// Spatial domain indexes some job queries (M6a).
     indexes: Vec<DomainIndex>,
     /// Graph colorings of `[Colored]` jobs, shared between jobs (spec 08 §4.2).
@@ -1463,6 +1502,7 @@ pub struct JobId(pub usize);
 impl Executor {
     pub fn load(module: JobModule) -> Result<Executor, ExecError> {
         let lib = Library::load(&module.dll).map_err(ExecError::Load)?;
+        let gpu_jobs_of_module = module.gpu.clone();
         let mut jobs = Vec::new();
         for job in module.jobs {
             let direct = Entry::new(&lib, &job, Strategy::Direct, &module.entries)?;
@@ -1501,6 +1541,7 @@ impl Executor {
                 last_run: 0,
                 scratch: Scratch::default(),
                 built_epoch: None,
+                rebuilds: 0,
                 queue_keys: Vec::new(),
                 queue_kidx: Vec::new(),
             });
@@ -1606,11 +1647,13 @@ impl Executor {
         }
         Ok(Executor {
             jobs,
+            gpu_jobs: gpu_jobs_of_module,
             streams,
             command_names,
             changes,
             tick: 1,
             payload: Vec::new(),
+            seg_spawns: Vec::new(),
             indexes,
             colors,
             copies: Vec::new(),
@@ -1867,7 +1910,7 @@ impl Executor {
         self.payload.clear();
         let mut dropped = 0;
         let mut spawns = 0u32;
-        let mut seg_spawns: Vec<(u32, u32)> = Vec::new(); // (record offset in the segment, spawn number)
+        let mut seg_spawns = std::mem::take(&mut self.seg_spawns);
         for id in jobs {
             let Some(wb) = &mut self.jobs[id.0].world else { continue };
             for b in 0..wb.base.len() {
@@ -1879,11 +1922,12 @@ impl Executor {
                 while i + 4 <= seg.len() {
                     let (op, n) = (seg[i] & 0xFF, seg[i] >> 8);
                     let mut h = se_fabric::Handle(seg[i + 2] as u64 | (seg[i + 3] as u64) << 32);
-                    // provisional handles name a spawn earlier in the same segment
+                    // provisional handles name a spawn earlier in the same segment (recorded in
+                    // increasing offset order, so a binary search finds it)
                     if h.id() == PROVISIONAL_ID {
-                        h = match seg_spawns.iter().find(|s| s.0 == h.generation()) {
-                            Some(&(_, k)) => provisional(k),
-                            None => se_fabric::Handle::NULL,
+                        h = match seg_spawns.binary_search_by_key(&h.generation(), |s| s.0) {
+                            Ok(k) => provisional(seg_spawns[k].1),
+                            Err(_) => se_fabric::Handle::NULL,
                         };
                     }
                     match op {
@@ -1898,6 +1942,30 @@ impl Executor {
                         6 => out.push(WorldCommand::RemoveAt(h, seg[i + 1], seg[i + 4])),
                         8 => out.push(WorldCommand::ClockScale(seg[i + 1], f32::from_bits(seg[i + 4]))),
                         9 => out.push(WorldCommand::ClockPause(seg[i + 1], seg[i + 4] != 0)),
+                        10 => {
+                            seg_spawns.push((i as u32, spawns));
+                            spawns += 1;
+                            out.push(WorldCommand::SpawnTemplate(seg[i + 1]));
+                        }
+                        11 => {
+                            let at = self.payload.len() as u32;
+                            self.payload.extend_from_slice(&seg[i + 4..i + 4 + n as usize]);
+                            out.push(WorldCommand::Set(h, seg[i + 1], (at, n)));
+                        }
+                        12 | 13 => {
+                            let mut parent = if op == 12 {
+                                se_fabric::Handle(seg[i + 4] as u64 | (seg[i + 5] as u64) << 32)
+                            } else {
+                                se_fabric::Handle::NULL
+                            };
+                            if parent.id() == PROVISIONAL_ID {
+                                parent = match seg_spawns.binary_search_by_key(&parent.generation(), |s| s.0) {
+                                    Ok(k) => provisional(seg_spawns[k].1),
+                                    Err(_) => se_fabric::Handle::NULL,
+                                };
+                            }
+                            out.push(WorldCommand::Attach(h, parent, seg[i + 1]));
+                        }
                         op => {
                             let p = (n > 0).then(|| {
                                 let at = self.payload.len() as u32;
@@ -1913,6 +1981,7 @@ impl Executor {
                 wb.counts[2 * b + 1] = 0;
             }
         }
+        self.seg_spawns = seg_spawns;
         dropped
     }
 
@@ -2002,6 +2071,11 @@ impl Executor {
         st
     }
 
+    /// The module's GPU jobs (spec 12 §3), for `se_render::Renderer::load_gpu_jobs`.
+    pub fn gpu_jobs(&self) -> &se_slang::GpuJobSet {
+        &self.gpu_jobs
+    }
+
     pub fn job_id(&self, name: &str) -> Result<JobId, ExecError> {
         self.jobs.iter().position(|j| j.job.name() == name).map(JobId).ok_or_else(|| ExecError::UnknownJob(name.into()))
     }
@@ -2075,7 +2149,8 @@ impl Executor {
             }
         }
         ej.queue_kidx.clear();
-        let mut iseg_ends = ej.coloring.as_mut().map(|c| std::mem::take(&mut c.iseg_ends)).unwrap_or_default();
+        // colored jobs keep these per coloring, others in their scratch (no allocation per rebuild)
+        let mut iseg_ends = std::mem::take(ej.coloring.as_mut().map_or(&mut ej.scratch.iseg_ends, |c| &mut c.iseg_ends));
         iseg_ends.clear();
         let passes = ej.coloring.as_ref().map_or(1, |c| self.colors[c.shared].colors.len());
         let (changes, since) = (&self.changes, ej.last_run);
@@ -2083,6 +2158,7 @@ impl Executor {
             |page: u32| ej.watch.iter().any(|&ci| changes[ci].stamps.get(page as usize).is_some_and(|s| s.load(Ordering::Relaxed) > since));
         let queue = ej.job.queue.as_ref().map(|ib| self.streams.iter().find(|s| s.command == ib.command).unwrap());
         ej.built_epoch = Some(epoch);
+        ej.rebuilds += 1;
         for e in [&mut ej.direct, &mut ej.masked, &mut ej.indexed] {
             e.bind_lookups(&ej.job, f);
         }
@@ -2324,7 +2400,7 @@ impl Executor {
             }
         }
         let items = if ej.coloring.is_some() { COLOR_BATCH_ITEMS } else { ej.batch_pages * PAGE };
-        let mut starts = ej.coloring.as_mut().map(|c| std::mem::take(&mut c.batch_starts)).unwrap_or_default();
+        let mut starts = std::mem::take(ej.coloring.as_mut().map_or(&mut s.batch_starts, |c| &mut c.batch_starts));
         starts.clear();
         let mut pass = 0usize;
         starts.push(s.batches.len() as u32);
@@ -2348,6 +2424,9 @@ impl Executor {
             c.version = sh.version;
             c.batch_starts = starts;
             c.iseg_ends = iseg_ends;
+        } else {
+            s.batch_starts = starts;
+            s.iseg_ends = iseg_ends;
         }
         if let Some(st) = queue {
             ej.queue_keys.clear();
@@ -2399,6 +2478,24 @@ impl Executor {
                 }
             }
         }
+    }
+
+    /// Leaves instances with tag component `comp` out of every spatial index (inactive pooled
+    /// instances, spec 10 §6.2); adding or removing the tag rebuilds the index.
+    pub fn exclude_from_indexes(&mut self, comp: u32) {
+        for ix in &mut self.indexes {
+            ix.exclude = Some(comp);
+            if !ix.deps.contains(&comp) {
+                ix.deps.push(comp);
+                ix.deps.sort_unstable();
+            }
+            ix.built_epoch = None;
+        }
+    }
+
+    /// How often job `id` rebuilt its segments (structure it depends on changed).
+    pub fn rebuilds(&self, id: JobId) -> u32 {
+        self.jobs[id.0].rebuilds
     }
 
     pub fn job_count(&self) -> usize {

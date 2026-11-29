@@ -1,0 +1,10 @@
+[package]
+name = "se-input"
+description = "Slang-Eng input devices (spec 10 §3.4): keyboard and mouse events, XInput gamepads, action mapping from input/*.ron"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-schema = { path = "../se-schema" }

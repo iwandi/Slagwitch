@@ -5,10 +5,11 @@
 //! `[w·n/W, (w+1)·n/W)`. While the structure is unchanged the same worker runs the same blocks
 //! every frame (they stay in its L2). Workers that finish early **steal** from the others'
 //! ranges. No allocation per frame after warm-up.
+use crate::game::{GameTables, field_ref, read_handle, write_bytes};
 use crate::plan::{Plan, SolveOptions, solve};
 use crate::pool::{Pool, cpu_for, pin_current_thread};
 use crate::{BatchKind, Executor, Frame, JobId, MAX_COLORS, WorldCommand};
-use se_fabric::{Fabric, FabricError, Handle};
+use se_fabric::{Fabric, FabricError, FieldRef, Handle};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy)]
@@ -47,9 +48,17 @@ pub struct Commands {
     adds: Vec<Add>,
     lists: Vec<(Handle, u32, ListOp)>,
     spawns: Vec<(u16, u32)>,
-    /// Spawns recorded by jobs (WorldCommands.spawn), numbered by provisional handles.
-    job_spawns: Vec<u16>,
+    /// Spawns recorded by jobs (WorldCommands.spawn / spawn_template), numbered by provisional
+    /// handles: (pattern, template or `NO_TEMPLATE`).
+    job_spawns: Vec<(u16, u32)>,
+    /// Field sets (WorldCommands.set): handle, field id, payload words.
+    sets: Vec<(Handle, u32, (u32, u32))>,
+    /// Relation changes (WorldCommands.attach / detach): child, parent (NULL: detach), relation.
+    links: Vec<(Handle, Handle, u32)>,
 }
+
+/// `job_spawns` entry of a plain pattern spawn.
+const NO_TEMPLATE: u32 = u32::MAX;
 
 impl Commands {
     pub fn despawn(&mut self, h: Handle) {
@@ -66,6 +75,13 @@ impl Commands {
     pub fn remove_component(&mut self, h: Handle, comp: u32) {
         self.removes.push((h, comp));
     }
+    /// Attaches `child` to `parent` under relation `rel` (spec 10 §8.2).
+    pub fn attach(&mut self, child: Handle, parent: Handle, rel: u32) {
+        self.links.push((child, parent, rel));
+    }
+    pub fn detach(&mut self, child: Handle, rel: u32) {
+        self.links.push((child, Handle::NULL, rel));
+    }
     pub fn is_empty(&self) -> bool {
         self.despawns.is_empty()
             && self.spawns.is_empty()
@@ -73,6 +89,8 @@ impl Commands {
             && self.adds.is_empty()
             && self.removes.is_empty()
             && self.lists.is_empty()
+            && self.sets.is_empty()
+            && self.links.is_empty()
     }
 }
 
@@ -108,6 +126,16 @@ pub struct FrameStats {
     /// Clock changes requested by jobs this frame (applied at the next frame start), and those
     /// ignored (the real clock, unknown clocks, invalid scales) (TQ1).
     pub clock_requests: u32,
+    /// Pooled instances added because a pool was empty, and spawns dropped at a pool's `max`
+    /// (spec 10 §6.2).
+    pub pool_grown: u32,
+    pub pool_exhausted: u32,
+    /// Despawns of global and team singletons, ignored (spec 10 §7.1).
+    pub scope_despawn_ignored: u32,
+    /// Relation attaches and detaches applied (spec 10 §8.2).
+    pub links: u32,
+    /// Field sets applied (`WorldCommands.set`, spec 10 §5.1).
+    pub sets: u32,
     pub clock_ignored: u32,
 }
 
@@ -151,6 +179,11 @@ pub struct Runtime {
     clocks: crate::Clocks,
     /// Clock changes recorded by jobs, applied at the start of the next frame in record order.
     clock_ops: Vec<WorldCommand>,
+    /// Templates, pools, relations, protected singletons (spec 10), from `set_game`.
+    game: GameTables,
+    /// Free (inactive) instances and total instances per pooled pattern.
+    pool_free: Vec<Vec<u32>>,
+    pool_total: Vec<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -182,6 +215,9 @@ impl Runtime {
             frame_index: 0,
             clocks: crate::Clocks::new(&solve_opts.clocks).map_err(|e| vec![e])?,
             clock_ops: Vec::new(),
+            game: GameTables::default(),
+            pool_free: Vec::new(),
+            pool_total: Vec::new(),
             warnings: solved.warnings,
         })
     }
@@ -189,9 +225,6 @@ impl Runtime {
     pub fn fabric(&self) -> &Fabric {
         &self.fabric
     }
-    /// Direct fabric access between frames (host-side setup, tests).
-    /// Mutable fabric access for the host. Writes through it are not change-tracked, so the next
-    /// frame rebuilds spatial indexes from scratch.
     /// The clocks (spec 09 §3): scale or pause them between frames.
     pub fn clocks(&self) -> &crate::Clocks {
         &self.clocks
@@ -201,10 +234,81 @@ impl Runtime {
         &mut self.clocks
     }
 
+    /// Direct fabric access between frames (host-side setup, tests). Writes through it are not
+    /// change-tracked, so the next frame rebuilds spatial indexes and the GPU mirror from scratch;
+    /// per-frame host data goes through [`Runtime::write`] instead.
     pub fn fabric_mut(&mut self) -> &mut Fabric {
         self.host_dirty = true;
         self.host_epoch += 1;
         &mut self.fabric
+    }
+
+    /// Writes field `field` of instance `id` between frames as a job would: the write is
+    /// change-tracked (detectors, incremental spatial indexes, the GPU mirror) and rebuilds
+    /// nothing from scratch. For per-frame host data such as player input (spec 10 §6.1).
+    /// False if the instance does not have the field.
+    pub fn write<T: Copy>(&mut self, id: u32, field: FieldRef, v: T) -> bool {
+        let done = self.fabric.write(id, field, v);
+        if done {
+            let end = self.fabric.id_page_end();
+            self.exec.mark_changed(field.comp, id..id + 1, end);
+        }
+        done
+    }
+
+    /// Installs the gameplay tables (spec 10): templates, pooled patterns, relations and the
+    /// singletons that cannot be despawned. Pools start empty; `pool_prewarm` fills them.
+    pub fn set_game(&mut self, tables: GameTables) {
+        let n = self.fabric.schema().pattern_count() as usize;
+        self.pool_free.resize_with(n, Vec::new);
+        self.pool_total.resize(n, 0);
+        for (p, spec) in tables.pools.iter().enumerate() {
+            if let Some(spec) = spec {
+                let free = &mut self.pool_free[p];
+                free.reserve(spec.max as usize - free.len().min(spec.max as usize));
+            }
+        }
+        self.game = tables;
+    }
+
+    pub fn game(&self) -> &GameTables {
+        &self.game
+    }
+
+    /// Replaces only the templates (after tuning changes, spec 10 §4.3).
+    pub fn set_game_templates(&mut self, templates: Vec<crate::game::Template>) {
+        self.game.templates = templates;
+    }
+
+    /// Adds `n` inactive instances to pooled pattern `p` now (load time; capped at the pool's max).
+    pub fn pool_prewarm(&mut self, p: u16, n: u32) -> Result<u32, FabricError> {
+        let Some(spec) = self.game.pool(p) else { return Ok(0) };
+        let n = n.min(spec.max.saturating_sub(self.pool_total[p as usize]));
+        self.pool_grow(p, n)?;
+        Ok(n)
+    }
+
+    /// Inactive instances ready in pooled pattern `p`.
+    pub fn pool_free(&self, p: u16) -> usize {
+        self.pool_free.get(p as usize).map_or(0, Vec::len)
+    }
+
+    /// Links `child` to `parent` through relation `rel` now, between frames, as an `attach`
+    /// record would at the sync point (spec 10 §8): both sides are written and change-tracked.
+    /// For host-built hierarchies such as UI screens (spec 11 §6.3).
+    pub fn attach(&mut self, child: Handle, parent: Handle, rel: u32) -> Result<(), FabricError> {
+        let mut st = FrameStats::default();
+        self.link(child, parent, rel, &mut st)
+    }
+
+    /// [`Runtime::write`] of element `k` of a LinearN / LookupN field.
+    pub fn write_at<T: Copy>(&mut self, id: u32, field: FieldRef, k: u32, v: T) -> bool {
+        let done = self.fabric.write_at(id, field, k, v);
+        if done {
+            let end = self.fabric.id_page_end();
+            self.exec.mark_changed(field.comp, id..id + 1, end);
+        }
+        done
     }
     /// The fabric (shared) and the executor (mutable) at once, e.g. to rebuild spatial indexes.
     /// Changes whenever the fabric may have been written without change stamps (`fabric_mut`,
@@ -253,6 +357,13 @@ impl Runtime {
     /// Replaces blob `id` of asset type `asset`.
     pub fn set_asset(&mut self, asset: u32, id: u32, bytes: &[u8]) -> Result<(), crate::ExecError> {
         self.fabric_mut().set_asset(asset, id, bytes).map_err(|e| crate::ExecError::Asset(format!("{e:?}")))
+    }
+
+    /// Replaces blob `id` of asset type `asset` without a host write (tuning, spec 10 §4): the jobs
+    /// that read the type rebind next frame, nothing else is rebuilt and the GPU mirror does not
+    /// sync fully (it keeps its copy of the blob until its next full sync).
+    pub fn update_asset(&mut self, asset: u32, id: u32, bytes: &[u8]) -> Result<(), crate::ExecError> {
+        self.fabric.set_asset(asset, id, bytes).map_err(|e| crate::ExecError::Asset(format!("{e:?}")))
     }
 
     /// Uploads `elems` as a blob of asset type `name`; `T` must have its C layout.
@@ -434,7 +545,14 @@ impl Runtime {
                     WorldCommand::Push(h, comp, p) => self.commands.lists.push((h, comp, ListOp::Push(p))),
                     WorldCommand::Clear(h, comp) => self.commands.lists.push((h, comp, ListOp::Clear)),
                     WorldCommand::RemoveAt(h, comp, k) => self.commands.lists.push((h, comp, ListOp::RemoveAt(k))),
-                    WorldCommand::Spawn(p) => self.commands.job_spawns.push(p),
+                    WorldCommand::Spawn(p) => self.commands.job_spawns.push((p, NO_TEMPLATE)),
+                    WorldCommand::SpawnTemplate(t) => {
+                        // an unknown template keeps its provisional number and spawns nothing
+                        let p = self.game.templates.get(t as usize).map_or(se_fabric::PATTERN_NONE, |x| x.pattern);
+                        self.commands.job_spawns.push((p, t));
+                    }
+                    WorldCommand::Set(h, field, p) => self.commands.sets.push((h, field, p)),
+                    WorldCommand::Attach(child, parent, r) => self.commands.links.push((child, parent, r)),
                     WorldCommand::ClockScale(..) | WorldCommand::ClockPause(..) => {
                         st.clock_requests += 1;
                         self.clock_ops.push(c);
@@ -517,8 +635,24 @@ impl Runtime {
         if self.commands.is_empty() {
             return Ok(());
         }
-        for i in 0..self.commands.despawns.len() {
-            if self.fabric.despawn(self.commands.despawns[i])? {
+        // despawns; relations may queue cascaded ones while we go (spec 10 §8.2)
+        let mut i = 0;
+        while i < self.commands.despawns.len() {
+            let h = self.commands.despawns[i];
+            i += 1;
+            if !self.fabric.is_alive(h) {
+                continue;
+            }
+            let p = self.fabric.pattern_of(h.id());
+            if self.game.is_protected(p) {
+                st.scope_despawn_ignored += 1;
+                continue;
+            }
+            self.unlink_despawned(h)?;
+            if self.game.pool(p).is_some() {
+                self.pool_release(h)?;
+                st.despawned += 1;
+            } else if self.fabric.despawn(h)? {
                 st.despawned += 1;
             }
         }
@@ -533,27 +667,12 @@ impl Runtime {
         self.spawned.clear();
         let mut i = 0;
         while i < self.commands.job_spawns.len() {
-            let p = self.commands.job_spawns[i];
+            let (p, t) = self.commands.job_spawns[i];
             let mut k = i + 1;
-            while k < self.commands.job_spawns.len() && self.commands.job_spawns[k] == p {
+            while k < self.commands.job_spawns.len() && self.commands.job_spawns[k] == (p, t) {
                 k += 1;
             }
-            self.spawn_runs.clear();
-            let runs = &mut self.spawn_runs;
-            st.spawned += self.fabric.spawn(p, (k - i) as u32, |r| runs.push(r))?;
-            for r in 0..self.spawn_runs.len() {
-                let run = self.spawn_runs[r].clone();
-                for id in run.clone() {
-                    self.spawned.push(self.fabric.handle(id));
-                }
-                let comps = self.fabric.schema().pattern(p).comp_count;
-                for c in 0..comps as usize {
-                    let e = self.fabric.schema().pattern_entries(p).nth(c).unwrap();
-                    if !e.optional() {
-                        self.exec.mark_changed(e.comp, run.clone(), page_end(&self.fabric));
-                    }
-                }
-            }
+            self.spawn_of(p, t, (k - i) as u32, true, st)?;
             i = k;
         }
         let spawned = &self.spawned;
@@ -565,6 +684,13 @@ impl Runtime {
         }
         for l in &mut self.commands.lists {
             l.0 = real(l.0);
+        }
+        for x in &mut self.commands.sets {
+            x.0 = real(x.0);
+        }
+        for x in &mut self.commands.links {
+            x.0 = real(x.0);
+            x.1 = real(x.1);
         }
         for i in 0..self.commands.adds.len() {
             let (h, c, value) = self.commands.adds[i];
@@ -583,6 +709,25 @@ impl Runtime {
                 write_value(&mut self.fabric, h.id(), c, &self.exec.payload()[at as usize..(at + n) as usize]);
                 self.exec.mark_changed(c, h.id()..h.id() + 1, page_end(&self.fabric));
             }
+        }
+        // field sets (spawn overrides), in record order after additions
+        for i in 0..self.commands.sets.len() {
+            let (h, field, (at, n)) = self.commands.sets[i];
+            let Some(fr) = field_ref(&self.fabric, field) else { continue };
+            if !self.fabric.is_alive(h) || n as usize * 4 < fr.size as usize {
+                continue;
+            }
+            let words = &self.exec.payload()[at as usize..(at + n) as usize];
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+            if write_bytes(&mut self.fabric, h.id(), fr, bytes) {
+                self.exec.mark_changed(fr.comp, h.id()..h.id() + 1, page_end(&self.fabric));
+                st.sets += 1;
+            }
+        }
+        // relation changes, in record order
+        for i in 0..self.commands.links.len() {
+            let (child, parent, r) = self.commands.links[i];
+            self.link(child, parent, r, st)?;
         }
         // list operations (LookupN), in record order, after additions so a new list can be filled
         for i in 0..self.commands.lists.len() {
@@ -611,20 +756,7 @@ impl Runtime {
         }
         for i in 0..self.commands.spawns.len() {
             let (p, c) = self.commands.spawns[i];
-            self.spawn_runs.clear();
-            let runs = &mut self.spawn_runs;
-            st.spawned += self.fabric.spawn(p, c, |r| runs.push(r))?;
-            // spawned instances count as changed for detectors watching their components
-            for r in 0..self.spawn_runs.len() {
-                let run = self.spawn_runs[r].clone();
-                let comps = self.fabric.schema().pattern(p).comp_count;
-                for k in 0..comps as usize {
-                    let e = self.fabric.schema().pattern_entries(p).nth(k).unwrap();
-                    if !e.optional() {
-                        self.exec.mark_changed(e.comp, run.clone(), page_end(&self.fabric));
-                    }
-                }
-            }
+            self.spawn_of(p, NO_TEMPLATE, c, false, st)?;
         }
         self.commands.despawns.clear();
         self.commands.removes.clear();
@@ -632,6 +764,260 @@ impl Runtime {
         self.commands.lists.clear();
         self.commands.spawns.clear();
         self.commands.job_spawns.clear();
+        self.commands.sets.clear();
+        self.commands.links.clear();
+        Ok(())
+    }
+
+    /// Spawns `n` instances of pattern `p` (from template `t` unless `NO_TEMPLATE`): taken from
+    /// the pool if `p` is pooled, else spawned. `record`: push their handles to `spawned` (job
+    /// spawns, numbered by provisional handles; NULL for spawns that could not happen).
+    fn spawn_of(&mut self, p: u16, t: u32, n: u32, record: bool, st: &mut FrameStats) -> Result<(), FabricError> {
+        let page_end = |f: &Fabric| f.id_page_end();
+        if p == se_fabric::PATTERN_NONE || (p as u32) >= self.fabric.schema().pattern_count() {
+            if record {
+                for _ in 0..n {
+                    self.spawned.push(Handle::NULL);
+                }
+            }
+            return Ok(());
+        }
+        if self.game.pool(p).is_some() {
+            for _ in 0..n {
+                match self.pool_acquire(p, st)? {
+                    Some(id) => {
+                        if let Some(tp) = self.game.templates.get(t as usize) {
+                            tp.apply(&mut self.fabric, id);
+                        }
+                        self.mark_spawned(p, id..id + 1);
+                        st.spawned += 1;
+                        if record {
+                            self.spawned.push(self.fabric.handle(id));
+                        }
+                    }
+                    None if record => self.spawned.push(Handle::NULL),
+                    None => {}
+                }
+            }
+            return Ok(());
+        }
+        self.spawn_runs.clear();
+        let runs = &mut self.spawn_runs;
+        st.spawned += self.fabric.spawn(p, n, |r| runs.push(r))?;
+        for r in 0..self.spawn_runs.len() {
+            let run = self.spawn_runs[r].clone();
+            for id in run.clone() {
+                if let Some(tp) = self.game.templates.get(t as usize) {
+                    tp.apply(&mut self.fabric, id);
+                }
+                if record {
+                    self.spawned.push(self.fabric.handle(id));
+                }
+            }
+            // spawned instances count as changed for detectors watching their components
+            let comps = self.fabric.schema().pattern(p).comp_count;
+            for c in 0..comps as usize {
+                let e = self.fabric.schema().pattern_entries(p).nth(c).unwrap();
+                if !e.optional() {
+                    self.exec.mark_changed(e.comp, run.clone(), page_end(&self.fabric));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stamps every required component of pattern `p` over `ids` as changed.
+    fn mark_spawned(&mut self, p: u16, ids: std::ops::Range<u32>) {
+        let end = self.fabric.id_page_end();
+        let comps = self.fabric.schema().pattern(p).comp_count;
+        for c in 0..comps as usize {
+            let e = self.fabric.schema().pattern_entries(p).nth(c).unwrap();
+            if !e.optional() {
+                self.exec.mark_changed(e.comp, ids.clone(), end);
+            }
+        }
+    }
+
+    // ---- pooled patterns (spec 10 §6.2) ---------------------------------------------------------
+    /// Spawns `n` instances of pooled pattern `p`, inactive, into its free list.
+    fn pool_grow(&mut self, p: u16, n: u32) -> Result<(), FabricError> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.spawn_runs.clear();
+        let runs = &mut self.spawn_runs;
+        self.fabric.spawn(p, n, |r| runs.push(r))?;
+        for r in 0..self.spawn_runs.len() {
+            // pushed in reverse, so the lowest ids are reused first
+            for id in self.spawn_runs[r].clone().rev() {
+                self.deactivate(id)?;
+                self.pool_free[p as usize].push(id);
+            }
+        }
+        self.pool_free[p as usize][..].sort_unstable_by(|a, b| b.cmp(a));
+        self.pool_total[p as usize] += n;
+        Ok(())
+    }
+
+    /// A free instance of pooled pattern `p`, active and reset to the schema defaults; the pool
+    /// grows when empty. None at the pool's max.
+    fn pool_acquire(&mut self, p: u16, st: &mut FrameStats) -> Result<Option<u32>, FabricError> {
+        if self.pool_free[p as usize].is_empty() {
+            let spec = self.game.pool(p).unwrap();
+            let n = spec.grow.max(1).min(spec.max.saturating_sub(self.pool_total[p as usize]));
+            if n == 0 {
+                st.pool_exhausted += 1;
+                return Ok(None);
+            }
+            self.pool_grow(p, n)?;
+            st.pool_grown += n;
+        }
+        let id = self.pool_free[p as usize].pop().unwrap();
+        if let Some(c) = self.game.inactive {
+            let h = self.fabric.handle(id);
+            self.fabric.remove_component(h, c)?;
+        }
+        self.fabric.reset_defaults(id);
+        Ok(Some(id))
+    }
+
+    /// Returns a live pooled instance to its pool: inactive, the inactive values written, a new
+    /// generation (handles to it go stale).
+    fn pool_release(&mut self, h: Handle) -> Result<(), FabricError> {
+        let id = h.id();
+        let p = self.fabric.pattern_of(id);
+        self.deactivate(id)?;
+        self.fabric.bump_generation(id);
+        self.pool_free[p as usize].push(id);
+        Ok(())
+    }
+
+    fn deactivate(&mut self, id: u32) -> Result<(), FabricError> {
+        let p = self.fabric.pattern_of(id);
+        if let Some(c) = self.game.inactive {
+            let h = self.fabric.handle(id);
+            self.fabric.add_component(h, c)?;
+        }
+        let end = self.fabric.id_page_end();
+        if let Some(spec) = self.game.pools.get(p as usize).and_then(Option::as_ref) {
+            spec.inactive.apply(&mut self.fabric, id);
+            for c in spec.inactive.components() {
+                self.exec.mark_changed(c, id..id + 1, end);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- relations (spec 10 §8.2) ----------------------------------------------------------------
+    /// Before `h` is despawned: it leaves its parents' lists, and its children are despawned
+    /// (cascade) or detached.
+    fn unlink_despawned(&mut self, h: Handle) -> Result<(), FabricError> {
+        let id = h.id();
+        let end = self.fabric.id_page_end();
+        for ri in 0..self.game.relations.len() {
+            let r = self.game.relations[ri];
+            if self.fabric.has(id, r.child.comp) {
+                let parent = read_handle(&self.fabric, id, r.child);
+                if parent != h && self.fabric.is_alive(parent) {
+                    self.unlink_parent_side(parent, h, &r);
+                }
+            }
+            if let Some(list) = r.parent_list
+                && self.fabric.has(id, list.comp)
+            {
+                let n = self.fabric.get(id, list).map_or(0, |b| b.len() / 8);
+                for k in 0..n {
+                    let c = self.fabric.get(id, list).map(|b| Handle(u64::from_ne_bytes(b[k * 8..k * 8 + 8].try_into().unwrap())));
+                    let Some(c) = c.filter(|&c| c != h && self.fabric.is_alive(c)) else { continue };
+                    self.drop_child(c, &r, end);
+                }
+            }
+            if let Some(one) = r.parent_one
+                && self.fabric.has(id, one.comp)
+            {
+                let c = read_handle(&self.fabric, id, one);
+                if c != h && self.fabric.is_alive(c) {
+                    self.drop_child(c, &r, end);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_child(&mut self, c: Handle, r: &crate::game::Relation, end: u32) {
+        if r.cascade {
+            self.commands.despawns.push(c);
+        } else if write_bytes(&mut self.fabric, c.id(), r.child, &Handle::NULL.0.to_ne_bytes()) {
+            self.exec.mark_changed(r.child.comp, c.id()..c.id() + 1, end);
+        }
+    }
+
+    /// Removes `child` from `parent`'s side of relation `r`.
+    fn unlink_parent_side(&mut self, parent: Handle, child: Handle, r: &crate::game::Relation) {
+        let (pid, end) = (parent.id(), self.fabric.id_page_end());
+        if let Some(list) = r.parent_list {
+            let k = self.fabric.get(pid, list).and_then(|b| b.as_chunks::<8>().0.iter().position(|c| u64::from_ne_bytes(*c) == child.0));
+            if let Some(k) = k
+                && self.fabric.list_remove(pid, list.comp, k as u32)
+            {
+                self.exec.mark_changed(list.comp, pid..pid + 1, end);
+            }
+        }
+        if let Some(one) = r.parent_one
+            && read_handle(&self.fabric, pid, one) == child
+            && write_bytes(&mut self.fabric, pid, one, &Handle::NULL.0.to_ne_bytes())
+        {
+            self.exec.mark_changed(one.comp, pid..pid + 1, end);
+        }
+    }
+
+    /// Attaches `child` to `parent` under relation `r`, or detaches it (`parent` NULL).
+    fn link(&mut self, child: Handle, parent: Handle, r: u32, st: &mut FrameStats) -> Result<(), FabricError> {
+        let Some(&rel) = self.game.relations.get(r as usize) else { return Ok(()) };
+        let cid = child.id();
+        if !self.fabric.is_alive(child) || !self.fabric.has(cid, rel.child.comp) {
+            return Ok(());
+        }
+        let end = self.fabric.id_page_end();
+        let old = read_handle(&self.fabric, cid, rel.child);
+        if old == parent {
+            return Ok(());
+        }
+        if self.fabric.is_alive(old) {
+            self.unlink_parent_side(old, child, &rel);
+        }
+        let attach = self.fabric.is_alive(parent);
+        if attach {
+            let pid = parent.id();
+            if let Some(one) = rel.parent_one
+                && self.fabric.has(pid, one.comp)
+            {
+                // 1:1: the parent's previous child leaves
+                let prev = read_handle(&self.fabric, pid, one);
+                if prev != child
+                    && self.fabric.is_alive(prev)
+                    && write_bytes(&mut self.fabric, prev.id(), rel.child, &Handle::NULL.0.to_ne_bytes())
+                {
+                    self.exec.mark_changed(rel.child.comp, prev.id()..prev.id() + 1, end);
+                }
+                write_bytes(&mut self.fabric, pid, one, &child.0.to_ne_bytes());
+                self.exec.mark_changed(one.comp, pid..pid + 1, end);
+            }
+            if let Some(list) = rel.parent_list
+                && let Some(k) = self.fabric.list_push(pid, list.comp)?
+            {
+                if let Some(dst) = self.fabric.get_mut(pid, list)
+                    && let Some(e) = dst.get_mut(k as usize * 8..k as usize * 8 + 8)
+                {
+                    e.copy_from_slice(&child.0.to_ne_bytes());
+                }
+                self.exec.mark_changed(list.comp, pid..pid + 1, end);
+            }
+        }
+        let to = if attach { parent } else { Handle::NULL };
+        write_bytes(&mut self.fabric, cid, rel.child, &to.0.to_ne_bytes());
+        self.exec.mark_changed(rel.child.comp, cid..cid + 1, end);
+        st.links += 1;
         Ok(())
     }
 }

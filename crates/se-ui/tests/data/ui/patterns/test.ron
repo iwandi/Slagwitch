@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // a text widget with its own counter
+    "counter_text": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiText", "Counter"],
+        storage: { "UiChildren": LookupN() },
+    ),
+})

@@ -1,0 +1,28 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The UI module's element patterns (spec 11 §6.1): every element can parent and stack others.
+Patterns({
+    "ui_node": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "ui_panel": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiStyle"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "ui_text": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiText"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "ui_label": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiStyle", "UiText"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "ui_icon": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiIcon"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "ui_image": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiImage"],
+        storage: { "UiChildren": LookupN() },
+    ),
+})

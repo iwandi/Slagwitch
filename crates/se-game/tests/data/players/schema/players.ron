@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// G6 players test: jobs read PlayerInput, whoever filled it (devices or the AI job).
+Schema(components: {
+    "Echo": (fields: [ (name: "move", ty: F32x2), (name: "presses", ty: U32), (name: "source", ty: U32) ]),
+})

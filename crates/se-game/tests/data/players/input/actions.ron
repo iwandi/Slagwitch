@@ -1,0 +1,14 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Input(
+    actions: { "move": Axis2, "fire": Button },
+    schemes: {
+        "keyboard_mouse": {
+            "move": Keys2D(up: "W", down: "S", left: "A", right: "D"),
+            "fire": Any([Mouse("Left"), Key("Space")]),
+        },
+        "gamepad": {
+            "move": Stick(side: "Left", deadzone: 0.2),
+            "fire": Trigger(side: "Right", threshold: 0.3),
+        },
+    },
+)

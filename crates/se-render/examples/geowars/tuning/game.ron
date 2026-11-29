@@ -1,0 +1,30 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Every balancing value of the demo (spec 10 §4): edit while it runs (Game::reload_tuning).
+Tuning({
+    "arena": (values: { "half": (32.0, 18.0) }),
+    "ship": (values: {
+        "speed": 16.0, "accel": 10.0, "radius": 0.6, "push": 15.0,
+        "fire_interval": 0.085, "bullet_speed": 42.0, "bullet_life": 1.6, "spread": 0.07, "respawn": 2.5,
+        // 1: enemies cannot kill ships (stress runs: `--heavy`)
+        "invulnerable": 0,
+    }),
+    // the autopilot: a human-ish pilot that reacts late and can be cornered
+    "ai": (values: { "flee_range": 4.5, "flee": 2.5, "walls": 30.0, "roam": 0.05 }),
+    "enemy": (rows: {
+        "seeker":   { "speed": 7.5, "radius": 0.7, "points": 50, "agility": 2.5, "hp": 3, "color": (0.25, 0.6, 1.0, 1.0) },
+        "wanderer": { "speed": 4.5, "radius": 0.8, "points": 25, "agility": 2.5, "hp": 2, "color": (0.85, 0.35, 1.0, 1.0) },
+        "dodger":   { "speed": 9.0, "radius": 0.7, "points": 100, "agility": 6.0, "hp": 5, "color": (0.35, 1.0, 0.45, 1.0) },
+        "dart":     { "speed": 13.0, "radius": 0.6, "points": 75, "agility": 1.0, "hp": 2, "color": (1.0, 0.5, 0.15, 1.0) },
+    }),
+    "waves": (values: {
+        "rate_start": 2.5, "rate_growth": 0.15, "rate_max": 14.0,
+        "swarm_rate": 24.0, "swarm_every": 20.0, "swarm_len": 2.5, "swarm_after": 15.0,
+        "dodgers_after": 15.0, "darts_after": 30.0, "haste_time": 90.0, "haste_max": 0.8, "lives": 3,
+    }),
+    // seconds the game-over banner shows, the join prompt's pulse (per second)
+    "hud": (values: { "banner": 4.0, "pulse": 2.5 }),
+    "fx": (values: {
+        "spark_speed": 16.0, "spark_life": 0.9, "shock_radius": 7.0, "shock_power": 90.0,
+        "death_shock_power": 400.0, "grid_k": 70.0, "grid_damp": 7.0,
+    }),
+})

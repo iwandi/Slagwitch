@@ -1,0 +1,104 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The UI module (spec 11 §6, spec 12 §5): UI elements are fabric entities. CPU jobs animate them
+// and fill them with game values; the GPU job `ui_layout` lays them out into the GPU-resident
+// UiLayout; the renderer's UI pass draws them. Projects pull it in with
+// `Engine(modules: [".../se-ui/ui"])` next to the render module, list the "ui" phase and load
+// the GPU jobs into the renderer (`Renderer::load_gpu_jobs`).
+Schema(
+    components: {
+        // where the element sits in its parent: anchors (0..1 of the parent, y down) plus pixel
+        // offsets of its corners
+        "UiRect": (
+            fields: [
+                (name: "anchor_min", ty: F32x2),
+                (name: "anchor_max", ty: F32x2),
+                (name: "offset_min", ty: F32x2),
+                (name: "offset_max", ty: F32x2),
+            ],
+            gpu: Mirror,
+        ),
+        // the hierarchy (relation "ui_children"), sibling order, layer of a root, visibility and
+        // alpha (inherited), clipping of the children
+        "UiNode": (
+            fields: [
+                (name: "parent", ty: InstanceRef),
+                (name: "order", ty: U32),
+                (name: "layer", ty: U32),
+                (name: "visible", ty: U32, default: 1),
+                (name: "clip", ty: U32),
+                (name: "alpha", ty: F32, default: 1.0),
+            ],
+            gpu: Mirror,
+        ),
+        "UiChildren": (fields: [ (name: "items", ty: InstanceRef) ]),
+        // a parent with axis 1 (horizontal) or 2 (vertical) places its children in order, `item`
+        // pixels each, `spacing` apart
+        "UiStack": (fields: [ (name: "axis", ty: U32), (name: "spacing", ty: F32), (name: "item", ty: F32x2) ], gpu: Mirror),
+        // a root anchored in the world: its offsets are pixels around the projected position of
+        // `target`'s Transform plus `offset` (hidden when the target is gone or behind the camera)
+        "UiWorld": (fields: [ (name: "target", ty: InstanceRef), (name: "offset", ty: F32x3) ], gpu: Mirror),
+        // written by the GPU job ui_layout every frame (GPU-resident, spec 12 §2): pixel rect,
+        // clip rect, draw key (layer << 56 | sibling orders root first), alpha (0: hidden)
+        "UiLayout": (
+            fields: [
+                (name: "rect", ty: F32x4),
+                (name: "clip", ty: F32x4),
+                (name: "key", ty: U64),
+                (name: "alpha", ty: F32),
+            ],
+            gpu: Gpu,
+        ),
+        // a rounded panel: fill, corner radius, border (pixels), drop shadow (blur pixels)
+        "UiStyle": (
+            fields: [
+                (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+                (name: "radius", ty: F32),
+                (name: "border", ty: F32),
+                (name: "border_color", ty: F32x4),
+                (name: "shadow", ty: F32),
+                (name: "shadow_offset", ty: F32x2),
+                (name: "shadow_color", ty: F32x4),
+            ],
+            gpu: Mirror,
+        ),
+        // text in an SDF font (SdfAtlas id): size in pixels per em, align (bits 0-1: left, center,
+        // right; bits 2-3: top, middle, bottom), word wrap, outline and glow in em; up to 64
+        // Latin-1 characters, four per word in c0..c3
+        "UiText": (
+            fields: [
+                (name: "font", ty: U32),
+                (name: "size", ty: F32, default: 24.0),
+                (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+                (name: "align", ty: U32),
+                (name: "wrap", ty: U32),
+                (name: "outline", ty: F32),
+                (name: "outline_color", ty: F32x4),
+                (name: "glow", ty: F32),
+                (name: "glow_color", ty: F32x4),
+                (name: "len", ty: U32),
+                (name: "c0", ty: U32x4),
+                (name: "c1", ty: U32x4),
+                (name: "c2", ty: U32x4),
+                (name: "c3", ty: U32x4),
+            ],
+            gpu: Mirror,
+        ),
+        // an icon of an SDF icon set, fitted into the element
+        "UiIcon": (
+            fields: [ (name: "atlas", ty: U32), (name: "icon", ty: U32), (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]) ],
+            gpu: Mirror,
+        ),
+        // a texture (Texture id) over the element
+        "UiImage": (
+            fields: [
+                (name: "texture", ty: U32),
+                (name: "uv", ty: F32x4, default: [0.0, 0.0, 1.0, 1.0]),
+                (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+            ],
+            gpu: Mirror,
+        ),
+    },
+    relations: {
+        "ui_children": (child: "UiNode.parent", parent_list: "UiChildren.items", on_parent_despawn: Despawn),
+    },
+)

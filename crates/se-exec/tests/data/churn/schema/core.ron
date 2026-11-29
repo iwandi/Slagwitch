@@ -1,0 +1,11 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// G0 churn test world: emitters spawn sparks from a job every frame, sparks age and despawn
+// themselves, so spawns and despawns run in steady state.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        "Life": (fields: [ (name: "t", ty: F32) ]),
+        "Emitter": (fields: [ (name: "rate", ty: U32, default: 4) ]),
+    },
+)

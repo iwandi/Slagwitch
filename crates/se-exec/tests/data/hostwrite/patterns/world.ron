@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "dot": (
+        id_pool: (extent_pages: 16),
+        components: ["Transform", "Near", "Seen"],
+        default: Spatial(domain: "world", group: ["Transform"]),
+    ),
+})

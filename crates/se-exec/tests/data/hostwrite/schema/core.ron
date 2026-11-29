@@ -1,0 +1,20 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// G0 host writes: the host moves dots between frames through Runtime::write; a neighbor query
+// and a detector must see the moves without full rebuilds.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Near": (fields: [ (name: "n", ty: U32) ]),
+        "Seen": (fields: [ (name: "n", ty: U32) ]),
+    },
+    spatial: {
+        "world": (
+            dims: 3,
+            bounds: (min: (-64.0, -64.0, -64.0), max: (64.0, 64.0, 64.0)),
+            cell_size: 8,
+            key: "Transform.pos",
+            split_at: 1024,
+            merge_threshold: 0.25,
+        ),
+    },
+)

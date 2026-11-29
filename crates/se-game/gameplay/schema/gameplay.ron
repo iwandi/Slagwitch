@@ -1,0 +1,27 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The gameplay module (spec 10): players and what they control, ownership, teams, lifetimes.
+// Projects pull it in with `Engine(modules: [".../se-game/gameplay"])`.
+Schema(
+    components: {
+        // a player (Player-scope singleton, §3.1, §7): slot, input source (0 none, 1 local, 2 AI,
+        // 3 remote), scheme and device of local input, team, the pawn it controls
+        "Player": (fields: [
+            (name: "slot", ty: U32),
+            (name: "source", ty: U32),
+            (name: "scheme", ty: U32),
+            (name: "device", ty: U32),
+            (name: "team", ty: U32),
+            (name: "pawn", ty: InstanceRef),
+        ]),
+        // the player that controls this instance (the pawn link, relation "pawn")
+        "Controlled": (fields: [ (name: "player", ty: InstanceRef) ]),
+        // the player this instance acts for (bullets, for score attribution)
+        "Owner": (fields: [ (name: "player", ty: InstanceRef) ]),
+        "Team": (fields: [ (name: "index", ty: U32) ]),
+        // seconds until `lifetime_tick` despawns the instance (§5.3)
+        "Lifetime": (fields: [ (name: "t", ty: F32) ]),
+    },
+    relations: {
+        "pawn": (child: "Controlled.player", parent_one: "Player.pawn", on_parent_despawn: Detach),
+    },
+)

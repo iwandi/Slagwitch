@@ -62,6 +62,21 @@ name = "se-fabric"
 version = "0.1.0"
 
 [[package]]
+name = "se-font"
+version = "0.1.0"
+
+[[package]]
+name = "se-game"
+version = "0.1.0"
+dependencies = [
+ "se-exec",
+ "se-fabric",
+ "se-input",
+ "se-schema",
+ "se-slang",
+]
+
+[[package]]
 name = "se-host"
 version = "0.1.0"
 dependencies = [
@@ -83,6 +98,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "se-input"
+version = "0.1.0"
+dependencies = [
+ "se-schema",
+]
+
+[[package]]
 name = "se-physics"
 version = "0.1.0"
 dependencies = [
@@ -100,8 +122,11 @@ dependencies = [
  "ash",
  "se-exec",
  "se-fabric",
+ "se-game",
+ "se-input",
  "se-schema",
  "se-slang",
+ "se-ui",
 ]
 
 [[package]]
@@ -118,6 +143,19 @@ name = "se-slang"
 version = "0.1.0"
 dependencies = [
  "se-fabric",
+]
+
+[[package]]
+name = "se-ui"
+version = "0.1.0"
+dependencies = [
+ "se-exec",
+ "se-fabric",
+ "se-font",
+ "se-game",
+ "se-render",
+ "se-schema",
+ "se-slang",
 ]
 
 [[package]]

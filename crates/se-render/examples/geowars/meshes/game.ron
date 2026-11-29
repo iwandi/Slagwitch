@@ -1,0 +1,12 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The demo's meshes (spec 11 §3.1): prisms over outlines in the arena plane, pointing along +Z.
+// Templates use them as "asset:mesh.<name>".
+Meshes({
+    "ship":     Extrude(points: [(0.0, 0.95), (0.7, -0.7), (0.0, -0.3), (-0.7, -0.7)], height: 0.35),
+    "bullet":   Extrude(points: [(0.0, 0.45), (0.12, 0.0), (0.0, -0.45), (-0.12, 0.0)], height: 0.15),
+    "seeker":   Extrude(points: [(0.0, 0.9), (0.6, 0.0), (0.0, -0.9), (-0.6, 0.0)], height: 0.35),
+    "wanderer": Extrude(shape: Star(points: 4, outer: 0.95, inner: 0.25, twist: 0.6), height: 0.3),
+    "dodger":   Extrude(shape: RoundedRect(size: (1.2, 1.2), radius: 0.15), holes: [RoundedRect(size: (0.6, 0.6), radius: 0.1)], height: 0.35),
+    "dart":     Extrude(points: [(0.0, 0.8), (0.5, -0.5), (-0.5, -0.5)], height: 0.3),
+    "cube":     Box(size: (1.0, 1.0, 1.0)),
+})

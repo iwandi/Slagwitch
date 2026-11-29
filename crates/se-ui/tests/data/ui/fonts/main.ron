@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Fonts({
+    "main": (file: "engine:Orbitron.ttf", charset: [(0x20, 0x7E)], em: 48.0, range: 8.0, axes: {"wght": 700.0}),
+})

@@ -172,10 +172,16 @@ impl Gpu {
                 ("timelineSemaphore", f12.timeline_semaphore),
                 ("storageBuffer8BitAccess", f12.storage_buffer8_bit_access),
                 ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
+                ("shaderDrawParameters", f11.shader_draw_parameters),
+                ("shaderDemoteToHelperInvocation", f13.shader_demote_to_helper_invocation),
                 ("dynamicRendering", f13.dynamic_rendering),
                 ("synchronization2", f13.synchronization2),
                 ("maintenance4", f13.maintenance4),
                 ("shaderInt64", core.shader_int64),
+                // bindless textures (spec 07 §2, 11 §4)
+                ("runtimeDescriptorArray", f12.runtime_descriptor_array),
+                ("descriptorBindingPartiallyBound", f12.descriptor_binding_partially_bound),
+                ("shaderSampledImageArrayNonUniformIndexing", f12.shader_sampled_image_array_non_uniform_indexing),
             ];
             let missing: Vec<&str> = need.iter().filter(|(_, v)| *v != vk::TRUE).map(|(n, _)| *n).collect();
             if !missing.is_empty() {
@@ -184,13 +190,20 @@ impl Gpu {
             }
 
             let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
-            let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true).shader_draw_parameters(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .scalar_block_layout(true)
                 .timeline_semaphore(true)
                 .storage_buffer8_bit_access(true)
+                .runtime_descriptor_array(true)
+                .descriptor_binding_partially_bound(true)
+                .shader_sampled_image_array_non_uniform_indexing(true)
                 .buffer_device_address(f12.buffer_device_address == vk::TRUE);
-            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(true)
+                .synchronization2(true)
+                .maintenance4(true)
+                .shader_demote_to_helper_invocation(true);
             let mut f2 = vk::PhysicalDeviceFeatures2::default()
                 .features(vk::PhysicalDeviceFeatures::default().shader_int64(true))
                 .push_next(&mut f11)
@@ -334,6 +347,48 @@ impl Gpu {
                 .map_err(|e| format!("{e:?}"))?;
             Ok(Image { image, memory, view, format, extent })
         }
+    }
+
+    /// A sampled 2D image holding `rgba` (rows top to bottom), uploaded through a staging buffer
+    /// and left in SHADER_READ_ONLY_OPTIMAL. Waits for the copy.
+    pub fn sampled_image(&self, extent: vk::Extent2D, format: vk::Format, rgba: &[u8]) -> Result<Image, String> {
+        let img =
+            self.image(extent, format, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR)?;
+        self.upload_image(&img, rgba)?;
+        Ok(img)
+    }
+
+    /// Replaces the pixels of a sampled image (same size), waiting for the copy. The GPU must not
+    /// be reading the image.
+    pub fn upload_image(&self, img: &Image, rgba: &[u8]) -> Result<(), String> {
+        use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+        let staging = self.buffer(rgba.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, Mem::Upload)?;
+        unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.ptr, rgba.len()) };
+        let color = vk::ImageAspectFlags::COLOR;
+        let r = self.one_shot(|cmd| unsafe {
+            barrier(
+                &self.device,
+                cmd,
+                img.image,
+                color,
+                (L::UNDEFINED, S::NONE, A::NONE),
+                (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: color, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: img.extent.width, height: img.extent.height, depth: 1 });
+            self.device.cmd_copy_buffer_to_image(cmd, staging.buffer, img.image, L::TRANSFER_DST_OPTIMAL, &[region]);
+            barrier(
+                &self.device,
+                cmd,
+                img.image,
+                color,
+                (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
+                (L::SHADER_READ_ONLY_OPTIMAL, S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ),
+            );
+        });
+        self.destroy_buffer(&staging);
+        r
     }
 
     pub fn destroy_image(&self, i: &Image) {

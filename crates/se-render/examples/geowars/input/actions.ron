@@ -1,0 +1,17 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Twin-stick controls (spec 10 §3.3): move and aim in screen space (x right, y up).
+Input(
+    actions: { "move": Axis2, "aim": Axis2, "fire": Button },
+    schemes: {
+        "keyboard_mouse": {
+            "move": Any([Keys2D(up: "W", down: "S", left: "A", right: "D"), Keys2D(up: "Up", down: "Down", left: "Left", right: "Right")]),
+            "aim": CursorFrom(anchor: "pawn"),
+            "fire": Any([Mouse("Left"), Key("Space")]),
+        },
+        "gamepad": {
+            "move": Stick(side: "Left", deadzone: 0.2),
+            "aim": Stick(side: "Right", deadzone: 0.25),
+            "fire": Any([Trigger(side: "Right", threshold: 0.3), Pad("RB")]),
+        },
+    },
+)

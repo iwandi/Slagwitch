@@ -14,10 +14,12 @@ pub mod codegen;
 mod compile;
 pub mod discover;
 mod ffi;
+pub mod gpu;
 mod json;
 
 pub use compile::{EntryLayout, ParamLayout};
 pub use discover::{Access, JobDecl, ParamKind, Variant};
+pub use gpu::{GpuJob, GpuJobSet, GpuUniform};
 
 use discover::{Column, Param};
 use ffi::Direction;
@@ -133,6 +135,21 @@ pub fn schema_module(schema: &Schema) -> Result<String, String> {
         let name = schema.pattern_name(p);
         if is_ident(name) {
             writeln!(out, "public static const uint PATTERN_{name} = {p}u;").unwrap();
+        }
+    }
+    out.push('\n');
+    // field ids for WorldCommands.set (spec 10 §5.1): component << 16 | field index
+    for c in 0..schema.component_count() {
+        let name = schema.component_name(c);
+        if c == CORE_GENERATION || c == CORE_PATTERN || !is_ident(name) {
+            continue;
+        }
+        for i in 0..schema.component(c).field_count as u32 {
+            let f = schema.component_field(c, i);
+            let fname = schema.field_name(&f);
+            if is_ident(fname) {
+                writeln!(out, "public static const uint FIELD_{name}_{fname} = {}u;", c << 16 | i).unwrap();
+            }
         }
     }
     out.push('\n');
@@ -1132,7 +1149,10 @@ fn resolve(schema: &Schema, mut d: JobDecl) -> Result<Job, String> {
         if comp == CORE_GENERATION || comp == CORE_PATTERN || field_count == 0 || schema.is_command(comp) {
             return Err(format!("job {job}: RWLookup<{name}> needs a component with fields"));
         }
-        if colored.is_empty() {
+        // RWChildren<C> (spec 10 §8.3) writes the children of the slot's own 1:n list: exclusive,
+        // so it needs no coloring
+        let from_children = d.params.iter().any(|p| p.hidden && p.name == param && matches!(p.kind, ParamKind::RwLookup { .. }));
+        if colored.is_empty() && !from_children {
             return Err(format!(
                 "job {job}: RWLookup<{name}> {param} writes other instances; the job needs [Colored(\"...\")] naming the InstanceRef fields it writes through (spec 08 §4.2)"
             ));
@@ -1243,6 +1263,8 @@ pub struct JobModule {
     pub entries: BTreeMap<String, EntryLayout>,
     pub reflect_ms: f64,
     pub compile_ms: f64,
+    /// `[GpuJob]` jobs (spec 12): run by the renderer, not the executor.
+    pub gpu: GpuJobSet,
 }
 
 impl JobModule {
@@ -1252,8 +1274,16 @@ impl JobModule {
 }
 
 pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, String> {
+    build_jobs_with(schema, opts, "")
+}
+
+/// [`build_jobs`] with `prelude` appended to the generated `schema.slang`: the project's
+/// generated gameplay names (tuning rows, templates, relations, spec 10), from `se-schema`.
+pub fn build_jobs_with(schema: &Schema, opts: &BuildOptions, prelude: &str) -> Result<JobModule, String> {
     std::fs::create_dir_all(&opts.out_dir).map_err(|e| format!("{}: {e}", opts.out_dir.display()))?;
-    std::fs::write(opts.out_dir.join("schema.slang"), schema_module(schema)?).map_err(|e| e.to_string())?;
+    let mut module = schema_module(schema)?;
+    module.push_str(prelude);
+    std::fs::write(opts.out_dir.join("schema.slang"), &module).map_err(|e| e.to_string())?;
 
     let mut search = vec![engine_slang_dir(), opts.out_dir.clone()];
     for f in &opts.job_files {
@@ -1283,6 +1313,15 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
     )?;
     let mut jobs = Vec::new();
     let mut errs = Vec::new();
+    // GPU jobs (spec 12 §3) are validated with the schema; they are not CPU entries
+    let (gpu_decls, decls): (Vec<JobDecl>, Vec<JobDecl>) = decls.into_iter().partition(|d| d.gpu);
+    let mut gpu_resolved = Vec::new();
+    for d in &gpu_decls {
+        match resolve(schema, d.clone()) {
+            Ok(j) => gpu_resolved.push(j.decl),
+            Err(e) => errs.push(e),
+        }
+    }
     for d in decls {
         let variants = match resolver_variants(schema, d, &tracks) {
             Ok(v) => v,
@@ -1316,6 +1355,26 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
     }
     if errs.is_empty() {
         errs = check_resolvers(schema, &jobs, &tracks);
+    }
+    let mut gpu = GpuJobSet::default();
+    if errs.is_empty() && !gpu_resolved.is_empty() {
+        let cpu: Vec<JobDecl> = jobs.iter().map(|j| j.decl.clone()).collect();
+        match gpu::describe(schema, &gpu_resolved, &cpu) {
+            Ok((gj, resident, mirrored)) => {
+                let src = opts.out_dir.join("gpu_jobs.slang");
+                std::fs::write(&src, gpu::generate(schema, &gpu_resolved, &gj, &resident)).map_err(|e| e.to_string())?;
+                gpu = GpuJobSet {
+                    jobs: gj,
+                    resident,
+                    mirrored,
+                    source: src,
+                    files: job_files.clone(),
+                    search: search.clone(),
+                    schema: module.clone(),
+                };
+            }
+            Err(e) => errs.push(e),
+        }
     }
     if !errs.is_empty() {
         return Err(errs.join("\n"));
@@ -1365,5 +1424,5 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
             }
         })
         .collect();
-    Ok(JobModule { jobs, assets, channels, domains, command_names, dll: c.dll, entries: c.entries, reflect_ms, compile_ms })
+    Ok(JobModule { jobs, assets, channels, domains, command_names, dll: c.dll, entries: c.entries, reflect_ms, compile_ms, gpu })
 }

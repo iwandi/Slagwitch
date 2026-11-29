@@ -5,7 +5,7 @@
 //!
 //! - **full**: the whole used arena, after a structural change of a mirrored stream (spawn,
 //!   despawn, add/remove: new blocks, page tables, members), a host write (`Runtime::fabric_mut`,
-//!   swaps) or arena growth;
+//!   swaps), a blob change of a watched asset type (`watch_assets`) or arena growth;
 //! - **changed pages**: otherwise only the id pages of mirrored columns whose change stamp is
 //!   newer than the copy's last sync, merged into byte runs (G3: copy changes, not frames).
 //!
@@ -39,6 +39,8 @@ struct Col {
 
 pub struct Mirror {
     comps: Vec<u32>,
+    /// Asset types whose blob changes (`Runtime::update_asset`) sync the copies fully.
+    assets: Vec<u32>,
     cols: Vec<Col>,
     copies: Vec<CopyState>,
     pages: Vec<u32>,
@@ -51,7 +53,20 @@ impl Mirror {
         let s = f.schema();
         let cols =
             comps.iter().flat_map(|&c| (0..s.component(c).field_count).map(move |field| Col { comp: c, field, ci: usize::MAX })).collect();
-        Mirror { comps: comps.to_vec(), cols, copies: vec![CopyState::default(); copies], pages: Vec::new(), runs: Vec::new() }
+        Mirror {
+            comps: comps.to_vec(),
+            assets: Vec::new(),
+            cols,
+            copies: vec![CopyState::default(); copies],
+            pages: Vec::new(),
+            runs: Vec::new(),
+        }
+    }
+
+    /// Also syncs fully when a blob of one of the asset types `assets` changes without a host
+    /// write (`Runtime::update_asset`, spec 11 §3.2): the GPU reads it the next frame.
+    pub fn watch_assets(&mut self, assets: &[u32]) {
+        self.assets = assets.to_vec();
     }
 
     /// Forgets what every copy holds (next syncs are full).
@@ -89,7 +104,7 @@ impl Mirror {
         let tick = ex.tick();
         // structure of the mirrored streams only (spec 08 §4.4): contacts and other churn elsewhere
         // in the fabric do not force full syncs. Epochs only grow, so their sum changes with any.
-        let epoch = self.comps.iter().fold(0u32, |a, &c| a.wrapping_add(f.stream_epoch(c)));
+        let epoch = self.comps.iter().chain(&self.assets).fold(0u32, |a, &c| a.wrapping_add(f.stream_epoch(c)));
         let full = !st.valid || st.struct_epoch != epoch || st.host_epoch != host_epoch || st.brk != brk;
         let mut stats = UploadStats { full, ..Default::default() };
         if full {

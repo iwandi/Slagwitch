@@ -1,0 +1,66 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Initial values (spec 10 §4.3): literals, tuning values, table rows and named mesh assets.
+Templates({
+    "game_start": (pattern: "game", values: {}),
+    "team_start": (pattern: "team", values: { "TeamState.lives": "tuning:waves.lives" }),
+    "ship": (pattern: "ship", values: {
+        "Renderable.mesh": "asset:mesh.ship",
+        "Renderable.color": (0.95, 0.95, 1.0, 1.0),
+        "Body.radius": "tuning:ship.radius",
+        "Body.kind": 0,
+        "Body.power": "tuning:ship.push",
+        "Ship.aim": (0.0, 0.0, 1.0),
+    }),
+    "bullet": (pattern: "bullet", values: {
+        "Renderable.mesh": "asset:mesh.bullet",
+        "Renderable.color": (1.0, 0.92, 0.35, 1.0),
+        "Body.radius": 0.25,
+        "Body.kind": 1,
+        "Body.power": 25.0,
+        "Lifetime.t": "tuning:ship.bullet_life",
+    }),
+    // an enemy's health bar: 56 x 14 pixels above it, the fill and "hp/max" inside
+    "hp_bar": (pattern: "hp_bar", values: {
+        "UiRect.offset_min": (-28.0, -48.0), "UiRect.offset_max": (28.0, -34.0),
+        "UiStyle.color": (0.0, 0.0, 0.0, 0.65), "UiStyle.radius": 3.0,
+        "UiStyle.border": 1.0, "UiStyle.border_color": (1.0, 1.0, 1.0, 0.45),
+    }),
+    "hp_fill": (pattern: "hp_fill", values: {
+        "UiRect.anchor_max": (0.0, 1.0), "UiRect.offset_min": (1.0, 1.0), "UiRect.offset_max": (55.0, -1.0),
+        "UiStyle.color": (0.3, 1.0, 0.4, 0.9), "UiStyle.radius": 2.0, "UiNode.order": 0,
+    }),
+    "hp_text": (pattern: "hp_text", values: {
+        "UiRect.anchor_max": (1.0, 1.0), "UiText.size": 11.0, "UiText.align": 5,
+        "UiText.outline": 0.1, "UiText.outline_color": (0.0, 0.0, 0.0, 0.9), "UiNode.order": 1,
+    }),
+    "spark": (pattern: "spark", values: { "Renderable.mesh": "asset:mesh.cube", "Transform.scale": (0.13, 0.13, 0.5) }),
+    "shock": (pattern: "shock", values: {
+        "Body.kind": 3,
+        "Body.radius": "tuning:fx.shock_radius",
+        "Body.power": "tuning:fx.shock_power",
+        "Lifetime.t": 0.25,
+        // drawn as a procedural ring (shock_ring), no mesh
+        "Renderable.mesh": "null",
+        "Renderable.color": (0.55, 0.9, 1.0, 1.0),
+    }),
+    "seeker": (pattern: "enemy", values: {
+        "Enemy.kind": "row:enemy.seeker", "Body.kind": 2, "Body.radius": "tuning:enemy.seeker.radius",
+        "Renderable.mesh": "asset:mesh.seeker", "Health.hp": "tuning:enemy.seeker.hp", "Health.max": "tuning:enemy.seeker.hp", "Renderable.color": "tuning:enemy.seeker.color",
+    }),
+    "wanderer": (pattern: "enemy", values: {
+        "Enemy.kind": "row:enemy.wanderer", "Body.kind": 2, "Body.radius": "tuning:enemy.wanderer.radius",
+        "Renderable.mesh": "asset:mesh.wanderer", "Health.hp": "tuning:enemy.wanderer.hp", "Health.max": "tuning:enemy.wanderer.hp", "Renderable.color": "tuning:enemy.wanderer.color",
+    }),
+    "dodger": (pattern: "enemy", values: {
+        "Enemy.kind": "row:enemy.dodger", "Body.kind": 2, "Body.radius": "tuning:enemy.dodger.radius",
+        "Renderable.mesh": "asset:mesh.dodger", "Health.hp": "tuning:enemy.dodger.hp", "Health.max": "tuning:enemy.dodger.hp", "Renderable.color": "tuning:enemy.dodger.color",
+    }),
+    "dart": (pattern: "enemy", values: {
+        "Enemy.kind": "row:enemy.dart", "Body.kind": 2, "Body.radius": "tuning:enemy.dart.radius",
+        "Renderable.mesh": "asset:mesh.dart", "Health.hp": "tuning:enemy.dart.hp", "Health.max": "tuning:enemy.dart.hp", "Renderable.color": "tuning:enemy.dart.color",
+    }),
+    "dot": (pattern: "dot", values: {
+        "Renderable.mesh": "asset:mesh.cube", "Renderable.color": (0.12, 0.16, 0.55, 1.0), "Transform.scale": (0.16, 0.06, 0.16),
+    }),
+    "wall": (pattern: "wall", values: { "Renderable.mesh": "asset:mesh.cube", "Renderable.color": (0.35, 0.75, 1.0, 1.0) }),
+})

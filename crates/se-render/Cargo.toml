@@ -12,6 +12,9 @@ ash = { version = "=0.38.0", default-features = false, features = ["linked", "de
 se-fabric = { path = "../se-fabric" }
 se-slang = { path = "../se-slang" }
 se-exec = { path = "../se-exec" }
+se-input = { path = "../se-input" }
+se-schema = { path = "../se-schema" }
 
 [dev-dependencies]
-se-schema = { path = "../se-schema" }
+se-game = { path = "../se-game" }
+se-ui = { path = "../se-ui" }

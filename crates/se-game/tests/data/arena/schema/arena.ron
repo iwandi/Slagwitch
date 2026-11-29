@@ -1,0 +1,35 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// se-game integration world (spec 10 G1-G5): tuning, templates, startup, scopes, relations, pools.
+Schema(
+    components: {
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        "Speed": (fields: [ (name: "v", ty: F32) ]),
+        "Health": (fields: [ (name: "hp", ty: F32) ]),
+        "Kind": (fields: [ (name: "row", ty: U32) ]),
+        "Wave": (fields: [ (name: "seen", ty: U32) ]),
+        "Near": (fields: [ (name: "sparks", ty: U32) ]),
+        "Inventory": (fields: [ (name: "items", ty: InstanceRef) ]),
+        "Loot": (fields: [ (name: "sum", ty: F32), (name: "count", ty: U32) ]),
+        "Item": (fields: [ (name: "owner", ty: InstanceRef), (name: "value", ty: F32), (name: "owner_hp", ty: F32) ]),
+        "GameState": (fields: [ (name: "wave", ty: U32) ]),
+        "TeamState": (fields: [ (name: "lives", ty: U32, default: 3) ]),
+        "PlayerState": (fields: [ (name: "score", ty: U32) ]),
+    },
+    commands: {
+        "AddScore": (fields: [ (name: "player", ty: InstanceRef), (name: "points", ty: U32) ], key: "player"),
+    },
+    spatial: {
+        "field": (
+            dims: 3,
+            bounds: (min: (-64.0, -64.0, -64.0), max: (64.0, 64.0, 64.0)),
+            cell_size: 8,
+            key: "Transform.pos",
+            split_at: 1024,
+            merge_threshold: 0.25,
+        ),
+    },
+    relations: {
+        "inventory": (child: "Item.owner", parent_list: "Inventory.items", on_parent_despawn: Despawn),
+    },
+)

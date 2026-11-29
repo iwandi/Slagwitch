@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// the render module (mesh and material assets, spec 07 §7), the gameplay module (spec 10) and the
+// UI module (spec 11)
+Engine(modules: ["../../render", "../../../se-game/gameplay", "../../../se-ui/ui"])

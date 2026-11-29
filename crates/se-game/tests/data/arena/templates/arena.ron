@@ -1,0 +1,11 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Templates({
+    "fast_unit": (pattern: "unit", values: {
+        "Speed.v": "tuning:kinds.fast.speed",
+        "Health.hp": "tuning:unit.hp",
+        "Kind.row": "row:kinds.fast",
+    }),
+    "spark": (pattern: "spark", values: { "Velocity.linear": (1.0, 0.0, 0.0) }, lifetime: 0.025),
+    "item": (pattern: "item", values: { "Item.value": 1.5 }),
+    "game_start": (pattern: "game", values: { "GameState.wave": 1 }),
+})

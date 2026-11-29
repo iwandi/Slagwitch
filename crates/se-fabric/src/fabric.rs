@@ -1562,6 +1562,44 @@ impl Fabric {
     pub fn handle(&self, id: u32) -> Handle {
         Handle::new(id, self.generation_of(id))
     }
+
+    /// Gives live instance `id` a new generation in place (pooled reuse, spec 10 §6.2): handles to
+    /// its previous life go stale, but no stream epoch moves, so nothing that caches structure is
+    /// invalidated. Returns the new handle (NULL if `id` is not alive).
+    pub fn bump_generation(&mut self, id: u32) -> Handle {
+        if self.pattern_of(id) == PATTERN_NONE {
+            return Handle::NULL;
+        }
+        match self.locate(CORE_GENERATION, id) {
+            Some((b, slot)) => unsafe {
+                let p = self.column_ptr(b, 0).0.add(slot as usize * 4);
+                let g = rd::<u32>(p).wrapping_add(1);
+                core::ptr::write_unaligned(p as *mut u32, g);
+                Handle::new(id, g)
+            },
+            None => Handle::NULL,
+        }
+    }
+
+    /// Writes the schema defaults into every component instance `id` has (Linear1 storage;
+    /// pooled reuse, spec 10 §6.2). Optional components stay as they are (present or absent);
+    /// Lookup storage is left alone. No structural change.
+    pub fn reset_defaults(&mut self, id: u32) {
+        let p = self.pattern_of(id);
+        if p == PATTERN_NONE {
+            return;
+        }
+        let n = self.sch().pattern_entries(p).count();
+        for i in 0..n {
+            let c = self.sch().pattern_entries(p).nth(i).map(|e| e.comp).unwrap();
+            if let Some((b, slot)) = self.locate(c, id)
+                && !self.is_lookup(b)
+                && self.has(id, c)
+            {
+                self.init_slots(c, b, slot, 1);
+            }
+        }
+    }
     pub fn is_alive(&self, h: Handle) -> bool {
         self.pattern_of(h.id()) != PATTERN_NONE && self.generation_of(h.id()) == h.generation()
     }

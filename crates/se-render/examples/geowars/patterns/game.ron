@@ -1,0 +1,64 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // scopes (spec 10 §7)
+    "game": (components: ["GameState"], scope: Global, template: "game_start"),
+    "team": (components: ["TeamState", "Team"], scope: Team(names: ["players"]), template: "team_start"),
+    "player": (components: ["Player", "PlayerInput", "PlayerState"], scope: Player(max: 4)),
+    // in the arena domain: they collide or push the grid
+    "ship": (
+        components: ["Transform", "Renderable", "Velocity", "Body", "Ship", "Controlled"],
+        default: Spatial(domain: "arena", group: ["Transform", "Body"]),
+    ),
+    "enemy": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Renderable", "Velocity", "Body", "Enemy", "Health"],
+        default: Spatial(domain: "arena", group: ["Transform", "Body"]),
+        reserve: 512,
+    ),
+    // pooled churn (spec 10 §6.2)
+    "bullet": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Renderable", "Velocity", "Body", "Lifetime", "Owner"],
+        default: Spatial(domain: "arena", group: ["Transform", "Body"]),
+        pool: (prewarm: 1024, grow: 256, max: 8192),
+    ),
+    "shock": (
+        components: ["Transform", "Body", "Lifetime", "Renderable", "Procedural"],
+        default: Spatial(domain: "arena", group: ["Transform", "Body"]),
+        pool: (prewarm: 256, grow: 128, max: 4096),
+    ),
+    "spark": (
+        id_pool: (extent_pages: 16),
+        components: ["Transform", "Renderable", "Velocity", "Lifetime", "Fade"],
+        pool: (prewarm: 4096, grow: 1024, max: 65536),
+    ),
+    // HUD widgets (ui/hud.ron): the UI module's elements plus what they show
+    "hud_panel": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiStyle", "Hud"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "hud_text": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiText", "Hud"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "hud_icon": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiIcon", "Hud"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    // health bars over enemies: a world-anchored frame, its fill and the numbers
+    "hp_bar": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiStyle", "UiWorld"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "hp_fill": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiStyle", "BarOf"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    "hp_text": (
+        components: ["UiRect", "UiNode", "UiLayout", "UiChildren", "UiStack", "UiText", "BarOf"],
+        storage: { "UiChildren": LookupN() },
+    ),
+    // scenery (startup spawns)
+    "dot": (id_pool: (extent_pages: 16), components: ["Transform", "Renderable", "GridPoint"]),
+    "wall": (components: ["Transform", "Renderable"]),
+})

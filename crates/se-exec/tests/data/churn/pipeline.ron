@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Pipeline(
+    phases: ["emit", "age"],
+    ambiguity: Error,
+)

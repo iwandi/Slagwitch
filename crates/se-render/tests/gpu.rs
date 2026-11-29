@@ -173,3 +173,35 @@ fn every_instance_in_view_is_drawn() {
     assert_eq!(st.meshlets_in, n, "{st:?}");
     no_validation_errors();
 }
+
+#[test]
+fn a_regenerated_mesh_draws_next_frame() {
+    use se_render::geometry::{build_meshes, regenerate};
+    use se_schema::ui::MeshGen;
+    let mut rt = runtime("gpu_regen", 1);
+    let Some(mut r) = renderer(&mut rt, "gpu_regen") else { return };
+    // a small box from a generator, in front of the camera
+    let named = build_meshes(rt.fabric_mut(), &[("box".into(), MeshGen::Box { size: (0.4, 0.4, 0.4) })], None).unwrap();
+    assert_eq!(named[0].0, "mesh.box");
+    let mesh_id = named[0].1;
+    let f = rt.fabric_mut();
+    let p = f.schema().find_pattern("spinner").unwrap();
+    let mut ids = Vec::new();
+    f.spawn(p, 1, |r| ids.extend(r)).unwrap();
+    let id = ids[0];
+    let fr = |f: &se_fabric::Fabric, p: &str| f.field(p).unwrap();
+    let (pos, color, speed, mesh) = (fr(f, "Transform.pos"), fr(f, "Renderable.color"), fr(f, "Spin.speed"), fr(f, "Renderable.mesh"));
+    f.write(id, pos, [0.0f32, 0.0, -3.0]);
+    f.write(id, color, [0.0f32, 1.0, 0.0, 1.0]);
+    f.write(id, mesh, mesh_id);
+    f.write(id, speed, 0.0f32);
+    let cam = Camera::look_at([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let green = |img: &[u8]| (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| px(img, x, y)[1] > 100).count();
+    rt.run_frame(1.0 / 60.0).unwrap();
+    let small = green(&r.render_capture(&mut rt, &cam).unwrap());
+    regenerate(&mut rt, mesh_id, &MeshGen::RoundedBox { size: (1.2, 1.2, 1.2), radius: 0.2, segments: 3 }, None).unwrap();
+    rt.run_frame(1.0 / 60.0).unwrap();
+    let big = green(&r.render_capture(&mut rt, &cam).unwrap());
+    assert!(small > 50 && big > 4 * small, "the regenerated mesh is drawn: {small} -> {big} pixels");
+    no_validation_errors();
+}

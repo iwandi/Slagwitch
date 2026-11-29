@@ -102,6 +102,28 @@ pub enum ParamKind {
     Uniform {
         ty: String,
     },
+    /// `Global<C>` / `Teams<C>` / `Players<C>` / `Pawns` (spec 10 §7.2): a scope's singletons,
+    /// built from the hidden `Lookup` parameter `lookup` and the hidden `ScopeTable` uniform
+    /// `table` the host writes.
+    Scope {
+        ty: String,
+        lookup: String,
+        table: String,
+    },
+    /// `[Parent("C.ref")] Parent<P>` (spec 10 §8.3): built from the hidden field parameter
+    /// `field` (the slot's InstanceRef) and the hidden `Lookup<P>` parameter `lookup`.
+    Parent {
+        ty: String,
+        lookup: String,
+        field: String,
+    },
+    /// `[Children("P.list")] Children<C>` / `RWChildren<C>` (spec 10 §8.3): the hidden span
+    /// `span` over the slot's InstanceRef list and the hidden `Lookup<C>` / `RWLookup<C>` `lookup`.
+    Children {
+        ty: String,
+        lookup: String,
+        span: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +165,8 @@ pub struct JobDecl {
     pub variant: Variant,
     pub params: Vec<Param>,
     pub columns: Vec<Column>,
+    /// `[GpuJob]`: runs on the GPU (spec 12 §3).
+    pub gpu: bool,
 }
 
 impl JobDecl {
@@ -299,7 +323,8 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
     for child in module_decl.children() {
         let Some(f) = child.as_function() else { continue };
         let attrs = f.attributes();
-        let Some(job) = attrs.iter().find(|a| a.name == "Job") else { continue };
+        let Some(job) = attrs.iter().find(|a| a.name == "Job" || a.name == "GpuJob") else { continue };
+        let gpu = job.name == "GpuJob";
         let attr = |n: &str| attrs.iter().find(|a| a.name == n).map(|a| a.args.clone()).unwrap_or_default();
         let func = f.name();
         // generated batch functions take these as arguments; a job function of the same name
@@ -384,12 +409,26 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
                 if params.iter().any(|p: &Param| matches!(p.kind, ParamKind::World { .. })) {
                     return Err(format!("job {func}: at most one WorldCommands parameter per job"));
                 }
-                let per_slot = match pattrs.iter().find(|a| a.name == "PerSlot") {
-                    Some(a) => match a.args.first().and_then(|s| s.parse::<u32>().ok()) {
+                let per_slot = match (pattrs.iter().find(|a| a.name == "PerSlot"), pattrs.iter().find(|a| a.name == "Spawns")) {
+                    (Some(_), Some(_)) => return Err(format!("job {func}: {pname}: [PerSlot] and [Spawns] exclude each other")),
+                    (Some(a), None) => match a.args.first().and_then(|s| s.parse::<u32>().ok()) {
                         Some(n) if (1..=1024).contains(&n) => n,
                         _ => return Err(format!("job {func}: [PerSlot] on {pname} must be 1..=1024")),
                     },
-                    None => 1,
+                    // spawns per slot, each with up to `overrides` field sets (spec 10 §5.1)
+                    (None, Some(a)) => {
+                        let n = a.args.first().and_then(|s| s.parse::<u32>().ok());
+                        let k = a.args.get(1).map_or(Some(4), |s| s.parse::<u32>().ok());
+                        match (n, k) {
+                            (Some(n), Some(k)) if n >= 1 && n * (1 + k) <= 1024 => n * (1 + k),
+                            _ => {
+                                return Err(format!(
+                                    "job {func}: [Spawns(n, overrides)] on {pname}: n >= 1 and n * (1 + overrides) <= 1024"
+                                ));
+                            }
+                        }
+                    }
+                    (None, None) => 1,
                 };
                 // payload words per record (default: the largest component)
                 let words = match pattrs.iter().find(|a| a.name == "RecordWords") {
@@ -405,6 +444,58 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
                     return Err(format!("job {func}: [InstanceId] {pname} must be an input uint"));
                 }
                 ParamKind::InstanceId
+            } else if let Some((kind, comp)) = ["Global", "Teams", "Players"]
+                .iter()
+                .find_map(|g| generic_arg(&ty, g).map(|c| (*g, c)))
+                .or_else(|| (ty.name() == "Pawns").then(|| ("Pawns", "Player".to_string())))
+            {
+                // scope singletons (spec 10 §7.2): a hidden Lookup and a hidden ScopeTable uniform
+                if dir != Direction::In {
+                    return Err(format!("job {func}: {kind} parameter {pname} must be an input"));
+                }
+                let (lookup, table) = (format!("__{pname}_l"), format!("__{pname}_t"));
+                params.push(Param { name: lookup.clone(), dir, kind: ParamKind::Lookup { comp: comp.clone() }, hidden: true });
+                params.push(Param { name: table.clone(), dir, kind: ParamKind::Uniform { ty: "ScopeTable".into() }, hidden: true });
+                let ty = if kind == "Pawns" { kind.to_string() } else { format!("{kind}<{comp}>") };
+                ParamKind::Scope { ty, lookup, table }
+            } else if let Some(a) = pattrs.iter().find(|a| a.name == "Parent") {
+                // relation child -> parent (spec 10 §8.3): the slot's InstanceRef field and a Lookup
+                let path = a.args.first().cloned().unwrap_or_default();
+                let comp = generic_arg(&ty, "Parent").ok_or_else(|| format!("job {func}: [Parent] parameter {pname} must be Parent<C>"))?;
+                if dir != Direction::In || !path.contains('.') {
+                    return Err(format!(
+                        "job {func}: [Parent(\"Component.field\")] Parent<C> {pname} must be an input naming an InstanceRef field"
+                    ));
+                }
+                if columns.iter().any(|c| c.path == path) {
+                    return Err(format!("job {func}: column {path} bound twice"));
+                }
+                let (lookup, field) = (format!("__{pname}_l"), format!("__{pname}_ref"));
+                columns.push(Column { path, ty: "uint64_t".into(), size: 8, access: Access::Read, span: false });
+                params.push(Param { name: field.clone(), dir, kind: ParamKind::Field { col: columns.len() - 1 }, hidden: true });
+                params.push(Param { name: lookup.clone(), dir, kind: ParamKind::Lookup { comp: comp.clone() }, hidden: true });
+                ParamKind::Parent { ty: format!("Parent<{comp}>"), lookup, field }
+            } else if let Some(a) = pattrs.iter().find(|a| a.name == "Children") {
+                // relation parent -> children (spec 10 §8.3): a span over the slot's list and a Lookup
+                let path = a.args.first().cloned().unwrap_or_default();
+                let (comp, rw) = match (generic_arg(&ty, "Children"), generic_arg(&ty, "RWChildren")) {
+                    (Some(c), _) => (c, false),
+                    (_, Some(c)) => (c, true),
+                    _ => return Err(format!("job {func}: [Children] parameter {pname} must be Children<C> or RWChildren<C>")),
+                };
+                if dir != Direction::In || !path.contains('.') {
+                    return Err(format!("job {func}: [Children(\"Component.field\")] {pname} must be an input naming an InstanceRef list"));
+                }
+                if columns.iter().any(|c| c.path == path) {
+                    return Err(format!("job {func}: column {path} bound twice"));
+                }
+                let (lookup, span) = (format!("__{pname}_l"), format!("__{pname}_s"));
+                columns.push(Column { path, ty: "uint64_t".into(), size: 0, access: Access::Read, span: true });
+                params.push(Param { name: span.clone(), dir, kind: ParamKind::Span { col: columns.len() - 1 }, hidden: true });
+                let lk = if rw { ParamKind::RwLookup { comp: comp.clone() } } else { ParamKind::Lookup { comp: comp.clone() } };
+                params.push(Param { name: lookup.clone(), dir, kind: lk, hidden: true });
+                let ty = if rw { format!("RWChildren<{comp}>") } else { format!("Children<{comp}>") };
+                ParamKind::Children { ty, lookup, span }
             } else if let Some(comp) = generic_arg(&ty, "RWLookup") {
                 if dir != Direction::In {
                     return Err(format!("job {func}: RWLookup parameter {pname} must be an input"));
@@ -466,6 +557,7 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
             params,
 
             columns,
+            gpu,
         });
     }
     Ok(jobs)

@@ -1,0 +1,18 @@
+[package]
+name = "se-ui"
+description = "Slang-Eng UI (spec 11 §6): UI elements as fabric entities laid out by Slang jobs, SDF atlases for fonts and icons, screens from RON"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }
+se-schema = { path = "../se-schema" }
+se-exec = { path = "../se-exec" }
+se-game = { path = "../se-game" }
+se-font = { path = "../se-font" }
+se-render = { path = "../se-render" }
+
+[dev-dependencies]
+se-slang = { path = "../se-slang" }

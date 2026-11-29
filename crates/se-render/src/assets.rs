@@ -53,6 +53,55 @@ impl Default for MaterialRecord {
     }
 }
 
+/// `Texture.format`.
+pub const TEXTURE_RGBA8: u32 = 0;
+pub const TEXTURE_RGBA8_SRGB: u32 = 1;
+
+/// `Texture` record (C layout, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextureRecord {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub pixels: u32,
+}
+
+/// `SdfAtlas` record (C layout, 48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfAtlasRecord {
+    pub texture: u32,
+    pub glyphs: u32,
+    pub glyph_count: u32,
+    pub kerning: u32,
+    pub kerning_count: u32,
+    pub em: f32,
+    pub range: f32,
+    pub ascender: f32,
+    pub descender: f32,
+    pub line_height: f32,
+    pub size: [f32; 2],
+}
+
+/// `SdfGlyph` record (C layout, 40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfGlyphRecord {
+    pub key: u32,
+    pub advance: f32,
+    pub plane: [f32; 4],
+    pub uv: [f32; 4],
+}
+
+/// `SdfKerning` record (C layout, 8 bytes): `pair` = first << 16 | second.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfKerningRecord {
+    pub pair: u32,
+    pub k: f32,
+}
+
 /// `Material.flags`.
 pub const MATERIAL_DOUBLE_SIDED: u32 = 1;
 pub const MATERIAL_ALPHA_BLEND: u32 = 2;
@@ -69,6 +118,11 @@ pub struct AssetTypes {
     pub group: u32,
     pub material: u32,
     pub texture_source: u32,
+    pub texture: u32,
+    pub texture_pixels: u32,
+    pub sdf_atlas: u32,
+    pub sdf_glyph: u32,
+    pub sdf_kerning: u32,
 }
 
 impl AssetTypes {
@@ -94,6 +148,11 @@ impl AssetTypes {
             group: t("MeshGroup", size_of::<Group>())?,
             material: t("Material", size_of::<MaterialRecord>())?,
             texture_source: t("TextureSource", 1)?,
+            texture: t("Texture", size_of::<TextureRecord>())?,
+            texture_pixels: t("TexturePixels", 4)?,
+            sdf_atlas: t("SdfAtlas", size_of::<SdfAtlasRecord>())?,
+            sdf_glyph: t("SdfGlyph", size_of::<SdfGlyphRecord>())?,
+            sdf_kerning: t("SdfKerning", size_of::<SdfKerningRecord>())?,
         })
     }
 }
@@ -128,6 +187,56 @@ pub fn store_material(f: &mut Fabric, m: &MaterialRecord) -> Result<u32, String>
 pub fn store_texture_source(f: &mut Fabric, source: &str) -> Result<u32, String> {
     let t = AssetTypes::of(f)?;
     add(f, t.texture_source, source.as_bytes())
+}
+
+/// Stores an RGBA8 texture (`width` x `height`, rows top to bottom); returns its id, which is
+/// also its bindless index on the GPU.
+pub fn store_texture(f: &mut Fabric, width: u32, height: u32, format: u32, rgba: &[u8]) -> Result<u32, String> {
+    let t = AssetTypes::of(f)?;
+    if rgba.len() != width as usize * height as usize * 4 || width == 0 || height == 0 {
+        return Err(format!("texture of {width}x{height} needs {} bytes, got {}", width as usize * height as usize * 4, rgba.len()));
+    }
+    let pixels = add(f, t.texture_pixels, rgba)?;
+    add(f, t.texture, bytes(&[TextureRecord { width, height, format, pixels }]))
+}
+
+/// The record of texture `id`.
+pub fn texture_record(f: &Fabric, id: u32) -> Option<TextureRecord> {
+    let t = AssetTypes::of(f).ok()?;
+    let b = f.asset(t.texture, id)?;
+    (b.len() == size_of::<TextureRecord>()).then(|| unsafe { (b.as_ptr() as *const TextureRecord).read_unaligned() })
+}
+
+/// Replaces the pixels of texture `id` (same size) between frames without a host write: the
+/// renderer uploads the image again before its next frame (spec 11 §4).
+pub fn update_texture(rt: &mut se_exec::runtime::Runtime, id: u32, rgba: &[u8]) -> Result<(), String> {
+    let t = AssetTypes::of(rt.fabric())?;
+    let rec = texture_record(rt.fabric(), id).ok_or_else(|| format!("no texture {id}"))?;
+    if rgba.len() != rec.width as usize * rec.height as usize * 4 {
+        return Err(format!("texture {id} is {}x{}", rec.width, rec.height));
+    }
+    rt.update_asset(t.texture_pixels, rec.pixels, rgba).map_err(|e| format!("{e:?}"))
+}
+
+/// Stores an SDF atlas: its RGBA8 texture, glyphs (sorted by key) and kerning (sorted by pair);
+/// `rec` names the blobs it gets. Returns the atlas id (what `UiText.font` and `UiIcon.atlas` hold).
+pub fn store_sdf_atlas(
+    f: &mut Fabric,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    glyphs: &[SdfGlyphRecord],
+    kerning: &[SdfKerningRecord],
+    mut rec: SdfAtlasRecord,
+) -> Result<u32, String> {
+    let t = AssetTypes::of(f)?;
+    rec.texture = store_texture(f, width, height, TEXTURE_RGBA8, rgba)?;
+    rec.glyphs = add(f, t.sdf_glyph, bytes(glyphs))?;
+    rec.glyph_count = glyphs.len() as u32;
+    rec.kerning = add(f, t.sdf_kerning, bytes(kerning))?;
+    rec.kerning_count = kerning.len() as u32;
+    rec.size = [width as f32, height as f32];
+    add(f, t.sdf_atlas, bytes(&[rec]))
 }
 
 /// The data blobs of one mesh level and its record (LODs and material filled in by the caller).
@@ -174,6 +283,28 @@ pub fn store_meshes(f: &mut Fabric, meshes: &[Mesh], materials: &[u32]) -> Resul
         f.set_asset(t.mesh, ids[k], bytes(&[rec])).map_err(|e| format!("{e:?}"))?;
     }
     Ok(ids)
+}
+
+/// Replaces mesh `id` (and its LOD chain) with `m`: new data blobs, the same id. The old blobs
+/// stay, unused.
+pub fn replace_mesh(f: &mut Fabric, id: u32, m: &Mesh, material: u32) -> Result<(), String> {
+    let t = AssetTypes::of(f)?;
+    if id >= f.asset_count(t.mesh) {
+        return Err(format!("no mesh {id}"));
+    }
+    let mut rec = store_level(f, &t, m)?;
+    rec.material = material;
+    let mut lod_ids = Vec::new();
+    for l in &m.lods {
+        let mut lr = store_level(f, &t, l)?;
+        lr.material = material;
+        lod_ids.push(add(f, t.mesh, bytes(&[lr]))?);
+    }
+    if let Some(&first) = lod_ids.first() {
+        rec.lod_first = first;
+        rec.lod_count = lod_ids.len() as u32;
+    }
+    f.set_asset(t.mesh, id, bytes(&[rec])).map_err(|e| format!("{e:?}"))
 }
 
 /// Stores one mesh; returns its id.

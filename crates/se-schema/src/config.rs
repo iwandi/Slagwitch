@@ -157,6 +157,9 @@ pub struct Schema {
     /// Animation channels (A1, spec 09 §4.1): `"Component.field": (interp: Linear)`.
     #[serde(default)]
     pub animation: BTreeMap<String, ChannelCfg>,
+    /// Relations (spec 10 §8.2): `"inventory": (child: "Item.owner", parent_list: "Inventory.items")`.
+    #[serde(default)]
+    pub relations: BTreeMap<String, crate::gameplay::RelationCfg>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -371,6 +374,18 @@ pub struct PatternCfg {
     pub storage: BTreeMap<String, Storage>,
     #[serde(default)]
     pub adapt: Option<AdaptCfg>,
+    /// Singleton scope (spec 10 §7.1): `Global`, `Team(names: [...])`, `Player(max: n)`.
+    #[serde(default)]
+    pub scope: Option<crate::gameplay::ScopeCfg>,
+    /// Template of the engine-created singletons (Global, Team) or of joining players.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Pooled instance reuse (spec 10 §6.2).
+    #[serde(default)]
+    pub pool: Option<crate::gameplay::PoolCfg>,
+    /// Instances whose ids and blocks are claimed at load (spec 10 §6.3).
+    #[serde(default)]
+    pub reserve: u32,
 }
 
 #[derive(Deserialize, Debug, Clone)]

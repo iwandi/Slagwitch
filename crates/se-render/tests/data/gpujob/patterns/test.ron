@@ -1,0 +1,6 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "thing": (components: ["Transform", "Seed", "Link", "Out", "Out2"]),
+    // has no Seed: the GPU jobs skip it
+    "other": (components: ["Transform", "Out"]),
+})

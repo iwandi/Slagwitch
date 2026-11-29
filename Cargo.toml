@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/se-fabric", "crates/se-schema", "crates/se-slang", "crates/se-exec", "crates/se-host", "crates/se-render", "crates/se-physics", "crates/se-import"]
+members = ["crates/se-fabric", "crates/se-schema", "crates/se-slang", "crates/se-exec", "crates/se-host", "crates/se-render", "crates/se-physics", "crates/se-game", "crates/se-input", "crates/se-import", "crates/se-font", "crates/se-ui"]
 # Spikes are standalone experiments with their own Cargo.lock; the toolchain build lives in third_party.
 exclude = ["spikes", "third_party"]
 

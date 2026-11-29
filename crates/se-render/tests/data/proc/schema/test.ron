@@ -1,0 +1,17 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// procedural shapes (spec 12 §4) next to mesh instances of the same shapes
+Schema(
+    components: {
+        "Transform": (
+            fields: [
+                (name: "pos", ty: F32x3),
+                (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+                (name: "scale", ty: F32x3, default: [1.0, 1.0, 1.0]),
+            ],
+            gpu: Mirror,
+        ),
+        "Renderable": (fields: [ (name: "mesh", ty: U32), (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]) ], gpu: Mirror),
+        // shape: 0 box, 1 sphere, 2 torus, 3 frustum, 4 prism
+        "Procedural": (fields: [ (name: "shape", ty: U32), (name: "segments", ty: U32, default: 16), (name: "params", ty: F32x4) ], gpu: Mirror),
+    },
+)

@@ -41,3 +41,14 @@ pub fn compile_scene(schema: &Schema, out_dir: &Path) -> Result<Vec<u32>, String
     }
     compile(&shader_dir().join("render.slang"), out_dir, &out_dir.join("render.spv"))
 }
+
+/// Compiles the procedural shapes (`proc.slang`, spec 12 §4) against `out_dir`'s `schema.slang`.
+pub fn compile_proc(out_dir: &Path) -> Result<Vec<u32>, String> {
+    compile(&shader_dir().join("proc.slang"), out_dir, &out_dir.join("proc.spv"))
+}
+
+/// Compiles the UI pass (`ui.slang`, spec 11 §7) against the `schema.slang` that `compile_scene`
+/// wrote into `out_dir`.
+pub fn compile_ui(out_dir: &Path) -> Result<Vec<u32>, String> {
+    compile(&shader_dir().join("ui.slang"), out_dir, &out_dir.join("ui.spv"))
+}

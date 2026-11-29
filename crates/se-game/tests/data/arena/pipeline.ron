@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Pipeline(
+    phases: ["think", "move", "resolve", "lifetime"],
+    ambiguity: Error,
+)

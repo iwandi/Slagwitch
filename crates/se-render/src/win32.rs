@@ -86,9 +86,51 @@ const IDC_ARROW: usize = 32512;
 
 static CLOSE: AtomicBool = AtomicBool::new(false);
 static RESIZED: AtomicBool = AtomicBool::new(false);
+/// Input events since the last `drain_input` (spec 10 §3.4); capacity reserved once.
+static EVENTS: std::sync::Mutex<Vec<se_input::RawEvent>> = std::sync::Mutex::new(Vec::new());
+
+fn push(e: se_input::RawEvent) {
+    if let Ok(mut v) = EVENTS.lock() {
+        v.push(e);
+    }
+}
 
 unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isize {
+    use se_input::RawEvent;
+    let (x, y) = ((l & 0xFFFF) as i16 as i32, ((l >> 16) & 0xFFFF) as i16 as i32);
     match msg {
+        0x0100 | 0x0101 => {
+            // WM_KEYDOWN / WM_KEYUP
+            push(RawEvent::Key(w as u32, msg == 0x0100));
+            0
+        }
+        0x0104 | 0x0105 => {
+            // WM_SYSKEYDOWN / WM_SYSKEYUP (Alt combinations): the system still handles them
+            push(RawEvent::Key(w as u32, msg == 0x0104));
+            unsafe { DefWindowProcW(h, msg, w, l) }
+        }
+        0x0200 => {
+            push(RawEvent::MouseMove(x, y));
+            0
+        }
+        0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x0207 | 0x0208 => {
+            let b = match msg {
+                0x0201 | 0x0202 => 0,
+                0x0204 | 0x0205 => 1,
+                _ => 2,
+            };
+            push(RawEvent::MouseButton(b, matches!(msg, 0x0201 | 0x0204 | 0x0207)));
+            0
+        }
+        0x020A => {
+            push(RawEvent::Wheel(((w >> 16) & 0xFFFF) as i16 as f32 / 120.0));
+            0
+        }
+        0x0008 => {
+            // WM_KILLFOCUS
+            push(RawEvent::FocusLost);
+            0
+        }
         WM_CLOSE => {
             CLOSE.store(true, Ordering::Relaxed);
             0
@@ -99,6 +141,7 @@ unsafe extern "system" fn wnd_proc(h: Hwnd, msg: u32, w: usize, l: isize) -> isi
         }
         WM_SIZE => {
             RESIZED.store(true, Ordering::Relaxed);
+            push(RawEvent::Resize(x.max(0) as u32, y.max(0) as u32));
             0
         }
         _ => unsafe { DefWindowProcW(h, msg, w, l) },
@@ -152,6 +195,9 @@ impl Window {
                 std::ptr::null_mut(),
             );
             assert!(hwnd != 0, "CreateWindowExW failed");
+            if let Ok(mut v) = EVENTS.lock() {
+                v.reserve(1024);
+            }
             Window { hwnd, hinstance }
         }
     }
@@ -169,6 +215,17 @@ impl Window {
             }
         }
         !CLOSE.load(Ordering::Relaxed)
+    }
+
+    /// Hands the input events received since the last call to `f` (keyboard, mouse, focus,
+    /// size), oldest first. Call after `pump`.
+    pub fn drain_input(&self, mut f: impl FnMut(se_input::RawEvent)) {
+        if let Ok(mut v) = EVENTS.lock() {
+            for &e in v.iter() {
+                f(e);
+            }
+            v.clear();
+        }
     }
 
     pub fn take_resized(&self) -> bool {

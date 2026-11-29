@@ -162,6 +162,12 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
     for (name, ty) in job.assets() {
         writeln!(out, "    Asset<{ty}> a_{name} = Asset<{ty}>(fw, fshift, ax_{name});").unwrap();
     }
+    // scope singletons (spec 10 §7.2): the hidden Lookup and the host's ScopeTable uniform
+    for p in &job.params {
+        if let ParamKind::Scope { ty, lookup, table } = &p.kind {
+            writeln!(out, "    {ty} a_{} = {ty}(a_{lookup}, u_{table});", p.name).unwrap();
+        }
+    }
     writeln!(out, "    for (uint i = 0; i < count; ++i)\n    {{").unwrap();
     match s {
         Strategy::Masked => writeln!(out, "        if (((mask[i >> 5] >> (i & 31u)) & 1u) == 0u) continue;").unwrap(),
@@ -253,6 +259,16 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
                 call.push(v);
             }
             ParamKind::Uniform { .. } => call.push(format!("u_{}", p.name)),
+            ParamKind::Scope { .. } => call.push(v),
+            // relations (spec 10 §8.3): built per slot from the hidden field / span and lookup
+            ParamKind::Parent { ty, lookup, field } => {
+                writeln!(out, "        {ty} {v} = {ty}(a_{lookup}, a_{field});").unwrap();
+                call.push(v);
+            }
+            ParamKind::Children { ty, lookup, span } => {
+                writeln!(out, "        {ty} {v} = {ty}(a_{span}, a_{lookup});").unwrap();
+                call.push(v);
+            }
         }
         // hidden parameters (resolver variants) are bound and loaded, not passed
         if p.hidden {
@@ -290,6 +306,15 @@ pub fn generate(jobs: &[JobDecl], imports: &[&str]) -> String {
         for s in STRATEGIES {
             batch(&mut out, job, s);
         }
+    }
+    if jobs.is_empty() {
+        // no CPU jobs (only GPU jobs, spec 12): the library still needs an entry to link
+        out.push_str(
+            "[shader(\"compute\")]
+[numthreads(1, 1, 1)]
+void se_no_cpu_jobs() {}
+",
+        );
     }
     out
 }

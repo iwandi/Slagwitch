@@ -1,0 +1,20 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "game": (components: ["GameState"], scope: Global, template: "game_start"),
+    "team": (components: ["TeamState", "Team"], scope: Team(names: ["red", "blue"])),
+    "player": (components: ["Player", "PlayerState"], scope: Player(max: 4)),
+    "unit": (
+        id_pool: (extent_pages: 4),
+        components: ["Transform", "Velocity", "Speed", "Health", "Kind", "Wave", "Near", "Inventory", "Loot", "Controlled"],
+        storage: { "Inventory": LookupN() },
+        reserve: 256,
+    ),
+    "item": (id_pool: (extent_pages: 4), components: ["Item"]),
+    // pooled churn: every unit emits one a frame, each lives three frames
+    "spark": (
+        id_pool: (extent_pages: 8),
+        components: ["Transform", "Velocity", "Lifetime"],
+        default: Spatial(domain: "field", group: ["Transform"]),
+        pool: (prewarm: 256, grow: 128, max: 100000),
+    ),
+})

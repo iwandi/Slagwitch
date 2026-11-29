@@ -26,6 +26,10 @@ project/
   jobs/*.ron             # Jobs(...)      optional job manifests (overrides)
   pipeline.ron           # Pipeline(...)  phases, ordering, sync policy
   startup/*.ron          # Startup(...)   initial spawns
+  meshes/*.ron           # Meshes({...})  generated meshes (spec 11 §3.1)
+  fonts/*.ron            # Fonts({...})   SDF fonts (spec 11 §5.2)
+  icons/*.ron            # Icons({...})   SDF icon sets from SVG path data (spec 11 §5.2)
+  ui/*.ron               # Ui(screens: {...}, strings: {...})   UI screens (spec 11 §6.5)
 ```
 
 ## 3. `engine.ron`
@@ -275,4 +279,7 @@ Init generators: `Value(v)`, `RandomBox(min, max)`, `RandomSphere(center, radius
 | `pipeline.ron`: `phases`, `ambiguity`, `write_granularity`, `sync.force_after` (validated) | ✅ (M3; sync points follow every phase anyway) |
 | `pipeline.ron`: `dependency_granularity: Block` | warning, `Job` used |
 | `pipeline.ron`: `repeat` | ✅ (P0: repeated phases run their levels n times, one sync point after the last; jobs in them cannot record commands; `Runtime::set_repeat`) |
-| `jobs/*.ron`, `startup/*.ron` | not loaded yet |
+| `startup/*.ron` | ✅ (G2, spec 10 §5.2: by template or pattern; `Value`, `RandomBox`, `RandomSphere`, `Grid`; vectors as tuples) |
+| `tuning/*.ron`, `templates/*.ron`, `input/*.ron`; patterns `scope`, `template`, `pool`, `reserve`; schema `relations` | ✅ (G1–G6, spec 10 §12) |
+| `meshes/*.ron`, `fonts/*.ron`, `icons/*.ron`, `ui/*.ron` | ✅ (U0–U6, spec 11 §12; read by se-render and se-ui) |
+| `jobs/*.ron` | not loaded yet |

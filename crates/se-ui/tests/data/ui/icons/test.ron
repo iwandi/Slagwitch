@@ -1,0 +1,7 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Icons({
+    "test": (view: 24.0, icons: {
+        "box": "M2 2 H22 V22 H2 Z",
+        "heart": "M12 21 L3.5 12.5 A5 5 0 0 1 12 5.5 A5 5 0 0 1 20.5 12.5 Z",
+    }),
+})

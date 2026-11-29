@@ -1,0 +1,29 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Ui(
+    screens: {
+        // a panel in the top left with a stack of three boxes, a counter, an image in the top right
+        "test": (anchor: Fill, children: [
+            (name: "panel", anchor: TopLeft, offset: (20.0, 20.0), size: (300.0, 200.0),
+             panel: (color: (0.1, 0.2, 0.8, 1.0), radius: 12.0, border: 2.0, border_color: (1.0, 1.0, 1.0, 1.0)),
+             children: [
+                (name: "title", anchor: Top, offset: (0.0, 10.0), size: (280.0, 40.0),
+                 text: (font: "main", size: 32.0, align: Center, string: "HELLO")),
+                (name: "row", anchor: BottomLeft, offset: (10.0, -10.0), size: (280.0, 40.0),
+                 stack: (axis: Horizontal, spacing: 10.0, item: (40.0, 40.0)),
+                 children: [
+                    (name: "box{i}", repeat: 3, icon: (set: "test", icon: "box", color: (1.0, 0.0, 0.0, 1.0))),
+                 ]),
+             ]),
+            (name: "count", pattern: "counter_text", anchor: Bottom, offset: (0.0, -20.0), size: (400.0, 60.0),
+             text: (font: "main", size: 48.0, align: Center, valign: Middle), values: {"Counter.every": 10}),
+            (name: "image", anchor: TopRight, offset: (-20.0, 20.0), size: (64.0, 64.0), image: (texture: "checker")),
+            (name: "hidden", anchor: Center, size: (100.0, 100.0), visible: false, panel: (color: (1.0, 1.0, 1.0, 1.0))),
+            // one icon (SVG arcs) at two sizes
+            (name: "big", anchor: BottomLeft, offset: (20.0, -20.0), size: (128.0, 128.0), icon: (set: "test", icon: "heart", color: (1.0, 1.0, 0.0, 1.0))),
+            (name: "small", anchor: BottomLeft, offset: (160.0, -20.0), size: (16.0, 16.0), icon: (set: "test", icon: "heart", color: (1.0, 1.0, 0.0, 1.0))),
+        ]),
+    },
+    strings: {
+        "score": "SCORE ",
+    },
+)

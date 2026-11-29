@@ -1,0 +1,9 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// input: the AI presses its players' buttons, players get ships; think: ships, enemies, waves;
+// move: integration; collide: bullets and ships record hits; resolve: hits, score, lives;
+// fx: sparks, the grid, restarts; hud: score tracking and the HUD's texts and visibility; ui: the
+// UI module's layout; lifetime: the gameplay module's countdowns.
+Pipeline(
+    phases: ["input", "think", "move", "collide", "resolve", "fx", "hud", "ui", "lifetime"],
+    ambiguity: Error,
+)

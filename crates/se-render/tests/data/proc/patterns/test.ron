@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "shape": (components: ["Transform", "Renderable", "Procedural"]),
+    "mesh": (components: ["Transform", "Renderable"]),
+})

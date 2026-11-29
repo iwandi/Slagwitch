@@ -5,7 +5,9 @@
 //! against what the fabric supports and produces the binary schema (`se_fabric::Schema` format)
 //! and the arena configuration. Load time only: this crate allocates freely.
 pub mod config;
+pub mod gameplay;
 mod migrate;
+pub mod ui;
 pub use migrate::{Migration, plan_migration};
 
 use config::*;
@@ -95,6 +97,20 @@ pub struct Project {
     pub pipeline_file: Option<PathBuf>,
     /// Module directories from `engine.ron` (`modules`), resolved against the project.
     pub module_dirs: Vec<PathBuf>,
+    /// Gameplay config (spec 10): tuning groups, templates, startup spawns, input, relations.
+    pub tuning: Vec<Def<gameplay::TuningGroupCfg>>,
+    pub templates: Vec<Def<gameplay::TemplateCfg>>,
+    pub startup: Vec<(Option<PathBuf>, gameplay::Startup)>,
+    pub input: Option<(gameplay::Input, Option<PathBuf>)>,
+    pub relations: Vec<Def<gameplay::RelationCfg>>,
+    /// The gameplay types were added (`expand_gameplay`).
+    pub gameplay_expanded: bool,
+    /// Geometry and UI config (spec 11): generated meshes, fonts, icon sets, screens, strings.
+    pub meshes: Vec<Def<ui::MeshGen>>,
+    pub fonts: Vec<Def<ui::FontCfg>>,
+    pub icons: Vec<Def<ui::IconSetCfg>>,
+    pub screens: Vec<Def<ui::Widget>>,
+    pub strings: Vec<Def<String>>,
 }
 
 fn ron_files(dir: &Path) -> Vec<PathBuf> {
@@ -129,6 +145,7 @@ impl Project {
         merge(&mut self.spatial, "spatial domain", s.spatial, file, errs);
         merge(&mut self.assets, "asset type", s.assets, file, errs);
         merge(&mut self.channels, "animation channel", s.animation, file, errs);
+        merge(&mut self.relations, "relation", s.relations, file, errs);
     }
     /// Adds the types every animation channel `C.f` generates (spec 09 §4.1), so patterns can
     /// name them: the contribution command `Anim_C_f`, the clip key asset `AnimKey_C_f`, the
@@ -298,8 +315,83 @@ pub fn load_project(dir: &Path) -> Result<Project, Vec<Diagnostic>> {
                 Err(e) => errs.push(e),
             }
         }
+        // gameplay roles (spec 10)
+        for f in ron_files(&root.join("tuning")) {
+            match parse_file::<gameplay::TuningFile>(&f) {
+                Ok(x) => merge(&mut p.tuning, "tuning group", x.0, Some(&f), &mut errs),
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("templates")) {
+            match parse_file::<gameplay::TemplatesFile>(&f) {
+                Ok(x) => merge(&mut p.templates, "template", x.0, Some(&f), &mut errs),
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("startup")) {
+            match parse_file::<gameplay::Startup>(&f) {
+                Ok(x) => p.startup.push((Some(f.clone()), x)),
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("input")) {
+            match parse_file::<gameplay::Input>(&f) {
+                Ok(x) => match &mut p.input {
+                    None => p.input = Some((x, Some(f.clone()))),
+                    Some((into, _)) => {
+                        for (k, v) in x.actions {
+                            if into.actions.insert(k.clone(), v).is_some() {
+                                errs.push(Diagnostic::new(Some(&f), format!("duplicate input action \"{k}\"")));
+                            }
+                        }
+                        into.schemes.extend(x.schemes);
+                    }
+                },
+                Err(e) => errs.push(e),
+            }
+        }
+    }
+    // geometry and UI roles (spec 11), project files after the modules'
+    for root in &roots {
+        for f in ron_files(&root.join("meshes")) {
+            match parse_file::<ui::MeshesFile>(&f) {
+                Ok(x) => merge(&mut p.meshes, "mesh", x.0, Some(&f), &mut errs),
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("fonts")) {
+            match parse_file::<ui::FontsFile>(&f) {
+                Ok(x) => {
+                    // font files are relative to the directory holding the fonts/ folder
+                    let items = x.0.into_iter().map(|(k, mut v)| {
+                        if !v.file.starts_with("engine:") {
+                            v.file = root.join(&v.file).to_string_lossy().into_owned();
+                        }
+                        (k, v)
+                    });
+                    merge(&mut p.fonts, "font", items, Some(&f), &mut errs)
+                }
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("icons")) {
+            match parse_file::<ui::IconsFile>(&f) {
+                Ok(x) => merge(&mut p.icons, "icon set", x.0, Some(&f), &mut errs),
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("ui")) {
+            match parse_file::<ui::UiFile>(&f) {
+                Ok(x) => {
+                    merge(&mut p.screens, "screen", x.screens, Some(&f), &mut errs);
+                    merge(&mut p.strings, "string", x.strings, Some(&f), &mut errs);
+                }
+                Err(e) => errs.push(e),
+            }
+        }
     }
     p.expand_animation(&mut errs);
+    p.expand_gameplay(&mut errs);
     if errs.is_empty() { Ok(p) } else { Err(errs) }
 }
 
@@ -513,11 +605,8 @@ pub fn compile(p: &Project) -> Result<Compiled, Vec<Diagnostic>> {
             ));
         }
         // gpu: Mirror is read by se-render (M8a: the mirror keeps the render components current);
-        // GPU-only components need GPU jobs (M8b)
-        if c.def.gpu == Gpu::Gpu {
-            warns
-                .push(Diagnostic::new(file, format!("component \"{}\": gpu: Gpu needs GPU jobs (M8b), stored on the CPU for now", c.name)));
-        }
+        // gpu: Gpu documents a component GPU jobs write: the glue derives the residency from the
+        // [GpuJob] declarations (spec 12 §2), the CPU keeps its (unused) storage for the structure
         let specs = field_specs(&c.name, &c.def.fields, file, &mut errs);
         b = b.component(&c.name, specs);
     }
@@ -816,4 +905,11 @@ pub fn compile(p: &Project) -> Result<Compiled, Vec<Diagnostic>> {
 /// `load_project` + `compile`.
 pub fn load_and_compile(dir: &Path) -> Result<Compiled, Vec<Diagnostic>> {
     compile(&load_project(dir)?)
+}
+
+/// Loads, compiles and extracts the gameplay data of a project (spec 10).
+pub fn load_game(dir: &Path) -> Result<(Compiled, gameplay::Gameplay), Vec<Diagnostic>> {
+    let p = load_project(dir)?;
+    let c = compile(&p)?;
+    Ok((c, p.gameplay()?))
 }
