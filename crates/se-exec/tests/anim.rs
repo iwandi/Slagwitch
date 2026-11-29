@@ -373,3 +373,90 @@ fn resolver_coverage_is_checked() {
     assert!(e.contains("Asset<Door> doors: Door is not an asset type"), "{e}");
     assert!(e.contains("Curve is an asset type; read it through Asset<Curve>"), "{e}");
 }
+
+/// Cubic channels run on a Catmull-Rom curve through the keys: at the keys exactly, between them
+/// with tangents from the neighbors (here 0.625 halfway up, where Linear gives 0.5).
+#[test]
+fn cubic_channels_pass_smoothly_through_their_keys() {
+    let m = build("anim_cubic", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
+    let mut rt = runtime(&m, 2);
+    let l = spawn(&mut rt, "light", 1)[0];
+    let clip = rt.executor_mut().add_clip("Light.intensity", &[(0.0f32, 0.0f32), (1.0, 1.0), (2.0, 0.0)]).unwrap();
+    set(&mut rt, l, "Animator_Light_intensity.clip", clip);
+    set(&mut rt, l, "Animator_Light_intensity.wrap", CLAMP);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        rt.run_frame(0.25).unwrap();
+        seen.push(get::<f32>(&rt, l, "Light.intensity"));
+    }
+    // Hermite on [0, 1]: tangents 1 (one-sided at the first key) and 0 (from the keys around 1)
+    let hermite =
+        |s: f32, m0: f32, m1: f32| m0 * (s * s * s - 2.0 * s * s + s) + (3.0 * s * s - 2.0 * s * s * s) + m1 * (s * s * s - s * s);
+    let want = [hermite(0.25, 1.0, 0.0), 0.625, hermite(0.75, 1.0, 0.0), 1.0];
+    for (k, w) in want.iter().enumerate() {
+        assert!((seen[k] - w).abs() < 1e-6, "t = {}: {} vs {w}", 0.25 * (k + 1) as f32, seen[k]);
+    }
+    assert!((seen[5] - 0.625).abs() < 1e-6, "mirrored on the way down: {seen:?}");
+    assert_eq!(seen[7], 0.0);
+}
+
+/// An animator crossfades into its next clip: gameplay requests it (a job in a later phase),
+/// both clips play and mix by the fade's progress, then the next clip takes over. Stepped values
+/// switch halfway through the fade.
+#[test]
+fn animators_crossfade_between_clips() {
+    let m = build("anim_crossfade", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
+    let mut rt = runtime(&m, 2);
+    let (w, sp) = (spawn(&mut rt, "widget", 1)[0], spawn(&mut rt, "sprite", 1)[0]);
+    let ex = rt.executor_mut();
+    let (a, b) =
+        (ex.add_clip("Widget.pos", &[(0.0f32, [0.0f32, 0.0])]).unwrap(), ex.add_clip("Widget.pos", &[(0.0f32, [10.0f32, -10.0])]).unwrap());
+    let (s1, s2) = (ex.add_clip("Sprite.frame", &[(0.0f32, 1u32)]).unwrap(), ex.add_clip("Sprite.frame", &[(0.0f32, 2u32)]).unwrap());
+    set(&mut rt, w, "Animator_Widget_pos.clip", a);
+    set(&mut rt, sp, "Animator_Sprite_frame.clip", s1);
+    rt.run_frame(0.125).unwrap();
+    assert_eq!(get::<[f32; 2]>(&rt, w, "Widget.pos"), [0.0, 0.0]);
+    assert_eq!(get::<u32>(&rt, w, "Animator_Widget_pos.next"), u32::MAX, "no crossfade by default");
+    // gameplay asks for clip b (seen in this frame's react phase, after the widget resolved)
+    set(&mut rt, w, "Widget.request", b + 1);
+    // the host crossfades the sprite directly over 0.5 s
+    set(&mut rt, sp, "Animator_Sprite_frame.next", s2);
+    set(&mut rt, sp, "Animator_Sprite_frame.fade", 0.5f32);
+    rt.run_frame(0.125).unwrap();
+    let mut xs = Vec::new();
+    let mut frames = vec![get::<u32>(&rt, sp, "Sprite.frame")];
+    for _ in 0..5 {
+        rt.run_frame(0.125).unwrap();
+        xs.push(get::<[f32; 2]>(&rt, w, "Widget.pos")[0]);
+        frames.push(get::<u32>(&rt, sp, "Sprite.frame"));
+    }
+    assert_eq!(xs, [2.5, 5.0, 7.5, 10.0, 10.0], "a quarter of the fade per frame, then the next clip");
+    assert_eq!(get::<u32>(&rt, w, "Animator_Widget_pos.clip"), b);
+    assert_eq!(get::<u32>(&rt, w, "Animator_Widget_pos.next"), u32::MAX, "the fade finished");
+    assert_eq!(get::<u32>(&rt, w, "Widget.request"), 0);
+    assert_eq!(frames, [1, 2, 2, 2, 2, 2], "stepped values switch halfway through the fade");
+    assert_eq!(get::<u32>(&rt, sp, "Animator_Sprite_frame.clip"), s2);
+}
+
+/// A track instance animates several channels by carrying several `Track_*` components: one
+/// tween moves a widget and fades a light, at half weight over their animators.
+#[test]
+fn one_track_instance_drives_several_channels() {
+    let m = build("anim_tween", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
+    let mut rt = runtime(&m, 2);
+    let (w, l, t) = (spawn(&mut rt, "widget", 1)[0], spawn(&mut rt, "light", 1)[0], spawn(&mut rt, "tween", 1)[0]);
+    let ex = rt.executor_mut();
+    let wp = ex.add_clip("Widget.pos", &[(0.0f32, [4.0f32, 8.0])]).unwrap();
+    let lc = ex.add_clip("Light.color", &[(0.0f32, [1.0f32, 0.5, 0.0, 1.0])]).unwrap();
+    let (hw, hl) = (rt.fabric().handle(w).0, rt.fabric().handle(l).0);
+    for (comp, target, clip) in [("Track_Widget_pos", hw, wp), ("Track_Light_color", hl, lc)] {
+        set(&mut rt, t, &format!("{comp}.target"), target);
+        set(&mut rt, t, &format!("{comp}.clip"), clip);
+        set(&mut rt, t, &format!("{comp}.weight"), 0.5f32);
+    }
+    rt.run_frame(0.1).unwrap();
+    assert_eq!(get::<[f32; 2]>(&rt, w, "Widget.pos"), [2.0, 4.0], "halfway from the widget's (empty) animator value");
+    assert_eq!(get::<[f32; 4]>(&rt, l, "Light.color"), [0.5, 0.25, 0.0, 0.5]);
+    let ex = rt.executor();
+    assert!(ex.job_id("widget.tracks").is_ok() && ex.job_id("light.tracks").is_ok() && ex.job_id("door.tracks").is_err());
+}

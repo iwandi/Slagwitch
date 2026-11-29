@@ -17,6 +17,13 @@ void light([Field("Light.color")] inout float4 color, Contributions<Anim_Light_c
     color = anim_blend_Light_color(color, c);
 }
 
+[Job("glow")]
+[Phase("resolve")]
+void glow([Field("Light.intensity")] inout float intensity, Contributions<Anim_Light_intensity> c)
+{
+    intensity = anim_blend_Light_intensity(intensity, c);
+}
+
 [Job("widget")]
 [Phase("resolve")]
 void widget([Field("Widget.pos")] inout float2 pos, Contributions<Anim_Widget_pos> c)
@@ -73,6 +80,17 @@ void hear([Field("Door.knocks")] inout uint knocks, [Field("Door.last")] out uin
 {
     knocks += ev.count();
     last = ev.get(ev.count() - 1u).event;
+}
+
+// gameplay crossfades a widget's animation into the requested clip over half a second
+[Job("request_widget")]
+[Phase("react")]
+void request_widget([Field("Widget.request")] inout uint request, [Component("Animator_Widget_pos")] inout Animator_Widget_pos an)
+{
+    if (request == 0u)
+        return;
+    anim_crossfade_Widget_pos(an, request - 1u, 0.5);
+    request = 0u;
 }
 
 // A0: a curve shared by every sampler, read by id

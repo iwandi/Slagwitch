@@ -91,3 +91,43 @@ fn phase_clocks_are_checked() {
     let plan = solve(&ex, &options()).unwrap().plan;
     assert_eq!(plan.phases.iter().map(|p| p.clock).collect::<Vec<_>>(), [CLOCK_GAME, CLOCK_WORLD, CLOCK_UI]);
 }
+
+/// TQ1: jobs change clocks through `WorldCommands` (bullet time from game code); the change applies
+/// at the next frame start, in record order. The real clock and unknown clocks are not changed.
+#[test]
+fn jobs_set_clock_scales_and_pauses() {
+    let (mut f, ex) = setup("clocks_jobs");
+    let (t, d) = (f.schema().find_pattern("ticker").unwrap(), f.schema().find_pattern("director").unwrap());
+    let (mut ticker, mut director) = (Vec::new(), Vec::new());
+    f.spawn(t, 1, |r| ticker.extend(r)).unwrap();
+    f.spawn(d, 1, |r| director.extend(r)).unwrap();
+    let mut rt = Runtime::new(f, ex, &options(), RuntimeConfig { threads: 2, reserve: 0, pin: false }).unwrap();
+    let (t, d) = (ticker[0], director[0]);
+    let field = |rt: &Runtime, n: &str| rt.fabric().field(n).unwrap();
+    let arm = |rt: &mut Runtime, scale: f32, pause: u32| {
+        for (n, v) in [("Director.armed", 1u32), ("Director.pause_game", pause)] {
+            let fl = field(rt, n);
+            rt.fabric_mut().write(d, fl, v);
+        }
+        let fl = field(rt, "Director.scale");
+        rt.fabric_mut().write(d, fl, scale);
+    };
+    let world = |rt: &Runtime| -> f32 { rt.fabric().read(t, field(rt, "Ticks.world")).unwrap() };
+    arm(&mut rt, 0.25, 0);
+    let st = rt.run_frame(0.1).unwrap();
+    assert_eq!(st.clock_requests, 4);
+    assert!((world(&rt) - 0.1).abs() < 1e-6, "this frame still at full speed");
+    let st = rt.run_frame(0.1).unwrap();
+    assert_eq!(st.clock_ignored, 2, "the real clock and clock 15 are not changed");
+    assert!((world(&rt) - 0.125).abs() < 1e-6, "bullet time from the next frame on");
+    assert_eq!((rt.clocks().scale(CLOCK_WORLD), rt.clocks().scale(se_exec::CLOCK_REAL)), (0.25, 1.0));
+    // pause the game from a job: the UI phase (where the director runs) goes on
+    arm(&mut rt, 1.0, 1);
+    rt.run_frame(0.1).unwrap();
+    let st = rt.run_frame(0.1).unwrap();
+    assert!(rt.clocks().paused(CLOCK_GAME) && st.phases_skipped == 2);
+    arm(&mut rt, 1.0, 0);
+    rt.run_frame(0.1).unwrap();
+    let st = rt.run_frame(0.1).unwrap();
+    assert!(!rt.clocks().paused(CLOCK_GAME) && st.phases_skipped == 0, "resumed by the job");
+}

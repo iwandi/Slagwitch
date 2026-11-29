@@ -1,0 +1,13 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Kinematic bodies animated by resolvers (spec 09 §5): `resolve` runs on real time (each animator
+// on its own clock), physics on the world clock.
+Pipeline(
+    phases: ["animate", "resolve", "broad", "pairs", "narrow", "substep", "finish", "islands", "sleep"],
+    repeat: { "substep": 4, "islands": 8 },
+    phase_clocks: {
+        "animate": "real", "resolve": "real",
+        "broad": "world", "pairs": "world", "narrow": "world", "substep": "world",
+        "finish": "world", "islands": "world", "sleep": "world",
+    },
+    ambiguity: Error,
+)

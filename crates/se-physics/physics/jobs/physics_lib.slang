@@ -535,34 +535,59 @@ Points flip(Points p)
 // (below), then contact points by clipping the two support faces (the points of each proxy near its
 // support plane).
 public static const uint SHAPE_HULL = 3u;
-public static const uint HULL_MAX = 32u;
+public static const uint HULL_MAX = 64u;
+
+// A convex hull as collision code reads it: its points in the body frame and the radius of the
+// largest sphere at the center inside it (Hulls.get fills it from the shared point blob).
+public struct HullShape
+{
+    public uint count;
+    public float inner;
+    public float3 p[HULL_MAX];
+};
+
+// Hull access for jobs (P3e, A0): the `Hull` component holds the point count, the inner radius and
+// the id of the hull's `HullPoint` asset blob, which every body with that shape shares. Jobs take
+// `Lookup<Hull>` and `Asset<HullPoint>` and pass `Hulls(lookup, points)` to the library.
+public struct Hulls
+{
+    public Lookup<Hull> refs;
+    public Asset<HullPoint> points;
+
+    public __init(Lookup<Hull> hull_refs, Asset<HullPoint> hull_points)
+    {
+        refs = hull_refs;
+        points = hull_points;
+    }
+
+    public uint64_t handle_of(uint id) { return refs.handle_of(id); }
+
+    // The hull of the handle's instance; false (count 0) if it has none.
+    public bool get(uint64_t h, out HullShape s)
+    {
+        s.count = 0u;
+        s.inner = 0.0;
+        Hull c;
+        if (!refs.get(h, c))
+            return false;
+        s.count = min(min(c.count, points.count(c.points)), HULL_MAX);
+        s.inner = c.inner;
+        for (uint i = 0u; i < s.count; ++i)
+            s.p[i] = points.get(c.points, i).p;
+        return true;
+    }
+};
 
 public struct Proxy
 {
-    public float3 p[32];
+    public float3 p[HULL_MAX];
     public uint n;
     public float r;
     public float3 axis[3]; // the body's axes (candidate normals for overlaps)
 };
 
-public float3 hull_point(Hull h, uint i)
-{
-    uint r = i & 3u;
-    switch (i >> 2u)
-    {
-    case 0u: return h.p0[r].xyz;
-    case 1u: return h.p1[r].xyz;
-    case 2u: return h.p2[r].xyz;
-    case 3u: return h.p3[r].xyz;
-    case 4u: return h.p4[r].xyz;
-    case 5u: return h.p5[r].xyz;
-    case 6u: return h.p6[r].xyz;
-    default: return h.p7[r].xyz;
-    }
-}
-
 // A collider as a world-space proxy (`h` is read for hulls only).
-public Proxy make_proxy(float3 pos, float4 rot, uint shape, float3 e, Hull h)
+public Proxy make_proxy(float3 pos, float4 rot, uint shape, float3 e, HullShape h)
 {
     Proxy x;
     x.n = 0u;
@@ -595,7 +620,7 @@ public Proxy make_proxy(float3 pos, float4 rot, uint shape, float3 e, Hull h)
     {
         x.n = min(h.count, HULL_MAX);
         for (uint i = 0u; i < x.n; ++i)
-            x.p[i] = pos + qrot(rot, hull_point(h, i));
+            x.p[i] = pos + qrot(rot, h.p[i]);
     }
     return x;
 }
@@ -609,7 +634,7 @@ public Proxy box_proxy_near(float3 pos, float4 rot, float3 e, float3 c, float re
     float3 lo = max(-e, l - float3(reach));
     float3 hi = min(e, l + float3(reach));
     hi = max(hi, lo); // apart: a flat sliver, far away
-    Hull none;
+    HullShape none;
     none.count = 0u;
     return make_proxy(pos + qrot(rot, 0.5 * (lo + hi)), rot, SHAPE_BOX, 0.5 * (hi - lo), none);
 }
@@ -1038,7 +1063,7 @@ public Points collide_proxies(Proxy A0, Proxy B0)
 }
 
 // Contact points of two colliders (`ha`, `hb` are read for hulls only).
-public Points collide(Transform ta, Collider ca, Hull ha, Transform tb, Collider cb, Hull hb)
+public Points collide(Transform ta, Collider ca, HullShape ha, Transform tb, Collider cb, HullShape hb)
 {
     Points pts;
     uint sa = ca.shape;
@@ -1210,11 +1235,11 @@ public bool ray_collider(float3 o, float3 d, float3 pos, float4 rot, uint shape,
 }
 
 // A ray against a collider of a grid (hulls: a sweep of radius 0 with GJK).
-bool ray_shape(float3 o, float3 d, float max_t, float3 pos, float4 rot, uint shape, float3 e, Lookup<Hull> hulls, uint id, out float t, out float3 n)
+bool ray_shape(float3 o, float3 d, float max_t, float3 pos, float4 rot, uint shape, float3 e, Hulls hulls, uint id, out float t, out float3 n)
 {
     if (shape != SHAPE_HULL)
         return ray_collider(o, d, pos, rot, shape, e, t, n);
-    Hull h;
+    HullShape h;
     h.count = 0u;
     hulls.get(hulls.handle_of(id), h);
     return cast_collider(o, o, 0.0, d, max_t, 0.0, pos, rot, shape, e, h, t, n);
@@ -1223,7 +1248,7 @@ bool ray_shape(float3 o, float3 d, float max_t, float3 pos, float4 rot, uint sha
 // The first collider of the dynamic grid along a ray, up to `max_t`. `expand`: the largest bounding
 // radius in that grid (configure's max_radius). The ray is walked in chunks; each chunk is a box
 // query, so the search stops at the first chunk with a hit.
-public RayHit raycast_bodies(Region_physics near, Lookup<Hull> hulls, float3 o, float3 d, float max_t, float expand, uint ignore)
+public RayHit raycast_bodies(Region_physics near, Hulls hulls, float3 o, float3 d, float max_t, float expand, uint ignore)
 {
     RayHit best;
     best.hit = false;
@@ -1260,7 +1285,7 @@ public RayHit raycast_bodies(Region_physics near, Lookup<Hull> hulls, float3 o, 
 }
 
 // The same over the static grid (`expand`: the largest static bounding radius).
-public RayHit raycast_statics(Region_static near, Lookup<Hull> hulls, float3 o, float3 d, float max_t, float expand, uint ignore)
+public RayHit raycast_statics(Region_static near, Hulls hulls, float3 o, float3 d, float max_t, float expand, uint ignore)
 {
     RayHit best;
     best.hit = false;
@@ -1297,7 +1322,7 @@ public RayHit raycast_statics(Region_static near, Lookup<Hull> hulls, float3 o, 
 }
 
 // The first collider along a ray over both grids (statics first: they usually end rays early).
-public RayHit raycast(Region_physics bodies, Region_static statics, Lookup<Hull> hulls, float3 o, float3 d, float max_t, float max_radius,
+public RayHit raycast(Region_physics bodies, Region_static statics, Hulls hulls, float3 o, float3 d, float max_t, float max_radius,
                       float max_static_radius, uint ignore)
 {
     RayHit a = raycast_statics(statics, hulls, o, d, max_t, max_static_radius, ignore);
@@ -1385,7 +1410,7 @@ public float segment_distance(float3 a0, float3 a1, float3 pos, float4 rot, uint
 // Sweeps the caster along unit d up to max_t against one collider and stops where the gap is
 // `skin`; t and the collider normal there. Touching but not approaching is not a hit.
 public bool cast_collider(float3 a0, float3 a1, float r, float3 d, float max_t, float skin, float3 pos, float4 rot, uint shape, float3 e,
-                          Hull h, out float t, out float3 n)
+                          HullShape h, out float t, out float3 n)
 {
     t = 0.0;
     n = float3(0.0, 1.0, 0.0);
@@ -1462,7 +1487,7 @@ public bool cast_proxy(Proxy A, Proxy B, float3 d, float max_t, float skin, out 
 
 // The first static hit by sweeping proxy A (any shape; `bound`: its bounding radius about A.p's
 // reference `center`) along unit d (continuous collision of boxes and hulls).
-public RayHit cast_statics_proxy(Region_static near, Lookup<Hull> hulls, Proxy A, float3 center, float bound, float3 d, float max_t, float skin,
+public RayHit cast_statics_proxy(Region_static near, Hulls hulls, Proxy A, float3 center, float bound, float3 d, float max_t, float skin,
                                  float expand, uint ignore)
 {
     RayHit best;
@@ -1486,7 +1511,7 @@ public RayHit cast_statics_proxy(Region_static near, Lookup<Hull> hulls, Proxy A
         float3 pos = near.Transform_pos(k);
         float4 rot = near.Transform_rot(k);
         float3 e = near.Collider_extent(k);
-        Hull h;
+        HullShape h;
         h.count = 0u;
         if (shape == SHAPE_HULL)
             hulls.get(hulls.handle_of(id), h);
@@ -1506,7 +1531,7 @@ public RayHit cast_statics_proxy(Region_static near, Lookup<Hull> hulls, Proxy A
 }
 
 // The first collider of the dynamic grid hit by a sweep (`expand`: the grid largest bounding radius).
-public RayHit cast_bodies(Region_physics near, Lookup<Hull> hulls, float3 a0, float3 a1, float r, float3 d, float max_t, float skin, float expand,
+public RayHit cast_bodies(Region_physics near, Hulls hulls, float3 a0, float3 a1, float r, float3 d, float max_t, float skin, float expand,
                          uint ignore)
 {
     RayHit best;
@@ -1531,7 +1556,7 @@ public RayHit cast_bodies(Region_physics near, Lookup<Hull> hulls, float3 a0, fl
             float t;
             float3 n;
             uint shape = near.Collider_shape(k);
-            Hull h;
+            HullShape h;
             h.count = 0u;
             if (shape == SHAPE_HULL)
                 hulls.get(hulls.handle_of(id), h);
@@ -1549,7 +1574,7 @@ public RayHit cast_bodies(Region_physics near, Lookup<Hull> hulls, float3 a0, fl
 }
 
 // The same over the static grid.
-public RayHit cast_statics(Region_static near, Lookup<Hull> hulls, float3 a0, float3 a1, float r, float3 d, float max_t, float skin, float expand,
+public RayHit cast_statics(Region_static near, Hulls hulls, float3 a0, float3 a1, float r, float3 d, float max_t, float skin, float expand,
                           uint ignore)
 {
     RayHit best;
@@ -1574,7 +1599,7 @@ public RayHit cast_statics(Region_static near, Lookup<Hull> hulls, float3 a0, fl
             float t;
             float3 n;
             uint shape = near.Collider_shape(k);
-            Hull h;
+            HullShape h;
             h.count = 0u;
             if (shape == SHAPE_HULL)
                 hulls.get(hulls.handle_of(id), h);
@@ -1592,7 +1617,7 @@ public RayHit cast_statics(Region_static near, Lookup<Hull> hulls, float3 a0, fl
 }
 
 // The first collider over both grids hit by a sphere (a0 == a1) or capsule sweep.
-public RayHit shape_cast(Region_physics bodies, Region_static statics, Lookup<Hull> hulls, float3 a0, float3 a1, float r, float3 d, float max_t,
+public RayHit shape_cast(Region_physics bodies, Region_static statics, Hulls hulls, float3 a0, float3 a1, float r, float3 d, float max_t,
                          float skin, float max_radius, float max_static_radius, uint ignore)
 {
     RayHit a = cast_statics(statics, hulls, a0, a1, r, d, max_t, skin, max_static_radius, ignore);
@@ -1618,7 +1643,7 @@ public struct Mover
 {
     public Region_physics bodies;
     public Region_static statics;
-    public Lookup<Hull> hulls;
+    public Hulls hulls;
     public float radius;       // capsule
     public float half_height;
     public float min_ground_y; // walkable: a surface normal with at least this y (cos of the max slope)
@@ -1736,4 +1761,23 @@ public Move move_character(Mover mv, float3 pos, float3 delta, float step, bool 
     }
     m.pos = p;
     return m;
+}
+
+// ---- kinematic bodies (spec 09 §5) ---------------------------------------------------------------
+// A kinematic body (the `Kinematic` tag, zero inverse mass) moves by the velocity in Body.state:
+// row 0 linear, row 1 angular. Animation resolvers set the velocities that reach their targets in
+// the next world step `dt` (Frame.dt_of(CLOCK_WORLD)), so the body follows its animation exactly,
+// pushes dynamic bodies and keeps its own clock's speed in bullet time.
+public float3 kinematic_velocity(float3 pos, float3 target, float dt) { return dt > 0.0 ? (target - pos) / dt : float3(0.0); }
+
+// Angular velocity turning `rot` into `target` in `dt` (the shorter way).
+public float3 kinematic_spin(float4 rot, float4 target, float dt)
+{
+    float4 dq = qmul(target, float4(-rot.xyz, rot.w));
+    if (dq.w < 0.0)
+        dq = -dq;
+    float s = length(dq.xyz);
+    if (dt <= 0.0 || s < 1.0e-9)
+        return float3(0.0);
+    return dq.xyz * (2.0 * atan2(s, dq.w) / (s * dt));
 }

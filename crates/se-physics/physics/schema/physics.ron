@@ -35,24 +35,22 @@ Schema(
         // Per body: the bodies it is joined to (LookupN list, written by the host with the joint).
         // Joined bodies do not collide (box3d's default).
         "JointEdges": (fields: [ (name: "other", ty: InstanceRef) ]),
-        // Convex hull (P3e, Collider.shape 3): up to 32 points in the body frame (center of mass,
-        // principal axes), four per block (rows xyz_), and the radius of the largest sphere at the
-        // center inside it (CCD core). Optional on body patterns; Collider.extent holds the largest
-        // |coordinate| per axis.
+        // Convex hull (P3e, Collider.shape 3): its points in the body frame (center of mass,
+        // principal axes) are a `HullPoint` asset blob (A0) shared by every body of that shape, at
+        // most 64; `inner` is the radius of the largest sphere at the center inside it (CCD core).
+        // Optional on body patterns; Collider.extent holds the largest |coordinate| per axis.
         "Hull": (
             fields: [
                 (name: "count", ty: U32),
                 (name: "inner", ty: F32),
-                (name: "p0", ty: F32x4x4),
-                (name: "p1", ty: F32x4x4),
-                (name: "p2", ty: F32x4x4),
-                (name: "p3", ty: F32x4x4),
-                (name: "p4", ty: F32x4x4),
-                (name: "p5", ty: F32x4x4),
-                (name: "p6", ty: F32x4x4),
-                (name: "p7", ty: F32x4x4),
+                (name: "points", ty: U32),                 // HullPoint asset id
             ],
         ),
+        // Tag of kinematic bodies (spec 09 §5): Body and Mass with zero inverse mass and inertia; they
+        // move by the velocity in Body.state, which lasts one world step (set it every frame: game
+        // code or an animation resolver, before the narrow phase), push
+        // dynamic bodies, are not pushed, never sleep and keep the bodies they touch awake.
+        "Kinematic": (fields: []),
         // Joints (P3a): a joint instance connects bodies a and b (b may be static).
         "JointPair": (fields: [ (name: "a", ty: InstanceRef), (name: "b", ty: InstanceRef) ]),
         // Definition: kind 0 spherical, 1 revolute, 2 weld, 3 distance, 4 prismatic, 5 wheel. Frames
@@ -169,6 +167,10 @@ Schema(
             cell_size: 32,
             key: "Transform.pos",
         ),
+    },
+    assets: {
+        // convex hull points (P3e), one blob per hull shape
+        "HullPoint": (fields: [ (name: "p", ty: F32x3) ]),
     },
     commands: {
         // Broadphase pair, delivered to its owner (the body that will own the contact).

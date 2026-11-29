@@ -167,7 +167,7 @@ impl Project {
             };
             use FieldType::*;
             let ok = match ch.def.interp {
-                Interp::Linear => matches!(ty, F32 | F32x2 | F32x3 | F32x4 | F32x3x3 | F32x4x4),
+                Interp::Linear | Interp::Cubic => matches!(ty, F32 | F32x2 | F32x3 | F32x4 | F32x3x3 | F32x4x4),
                 Interp::Rotation => ty == F32x4,
                 Interp::Step => true,
             };
@@ -175,7 +175,7 @@ impl Project {
                 errs.push(Diagnostic::new(
                     file,
                     format!(
-                        "animation channel \"{}\": interp {:?} does not apply to {ty:?} (Linear: F32 scalars, vectors, matrices; Rotation: F32x4; Step: any)",
+                        "animation channel \"{}\": interp {:?} does not apply to {ty:?} (Linear, Cubic: F32 scalars, vectors, matrices; Rotation: F32x4; Step: any)",
                         ch.name, ch.def.interp
                     ),
                 ));
@@ -192,7 +192,7 @@ impl Project {
             }
             let player = || {
                 vec![
-                    f("clip", U32, None),
+                    f("clip", U32, Some(u32::MAX as f64)), // none (ANIM_NONE) until assigned
                     f("time", F32, None),
                     f("speed", F32, Some(1.0)),
                     f("weight", F32, Some(1.0)),
@@ -215,7 +215,15 @@ impl Project {
             self.commands.push(Def { name: names[0].clone(), def: command, file: ch.file.clone() });
             let keys = AssetCfg { fields: vec![f("t", F32, None), f("v", ty, None), f("event", U32, None)] };
             self.assets.push(Def { name: names[1].clone(), def: keys, file: ch.file.clone() });
-            self.components.push(Def { name: names[2].clone(), def: def(player()), file: ch.file.clone() });
+            // crossfade: `next` clip (none: u32::MAX), its time, the fade length and progress
+            let mut animator = player();
+            animator.extend([
+                f("next", U32, Some(u32::MAX as f64)),
+                f("next_time", F32, None),
+                f("fade", F32, None),
+                f("fade_t", F32, None),
+            ]);
+            self.components.push(Def { name: names[2].clone(), def: def(animator), file: ch.file.clone() });
             let mut track = vec![f("target", InstanceRef, None)];
             track.extend(player());
             track.extend([f("layer", U32, None), f("mode", U32, None)]);
@@ -562,6 +570,7 @@ pub fn compile(p: &Project) -> Result<Compiled, Vec<Diagnostic>> {
                 Interp::Linear => se_fabric::Interp::Linear,
                 Interp::Rotation => se_fabric::Interp::Rotation,
                 Interp::Step => se_fabric::Interp::Step,
+                Interp::Cubic => se_fabric::Interp::Cubic,
             },
             events: ch.def.events,
             phase: ch.def.phase.clone(),

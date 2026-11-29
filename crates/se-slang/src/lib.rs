@@ -226,7 +226,7 @@ fn channel_module(out: &mut String, schema: &Schema, k: u32) {
     writeln!(out, "// ---- animation channel {path} ({interp:?}{}) ----", if ch.events() { ", events" } else { "" }).unwrap();
     writeln!(out, "public static const uint CHANNEL_{n} = {k}u;").unwrap();
     let mix = match interp {
-        Interp::Linear => "a + (b - a) * s",
+        Interp::Linear | Interp::Cubic => "a + (b - a) * s",
         Interp::Rotation => "fab_quat_slerp(a, b, s)",
         Interp::Step => "s < 1.0 ? a : b",
     };
@@ -248,7 +248,26 @@ fn channel_module(out: &mut String, schema: &Schema, k: u32) {
     w(out, "    uint lo = 0u;\n    uint hi = cnt - 1u;\n    while (hi - lo > 1u)\n    {\n        uint mid = (lo + hi) >> 1;\n");
     w(out, "        if (clips.get(clip, mid).t <= at)\n            lo = mid;\n        else\n            hi = mid;\n    }\n");
     w(out, "    a = clips.get(clip, lo);\n    b = clips.get(clip, hi);\n");
-    writeln!(out, "    return anim_mix_{n}(a.v, b.v, (at - a.t) / max(b.t - a.t, 1.0e-20));\n}}").unwrap();
+    if interp == Interp::Cubic {
+        // Catmull-Rom on uneven key times: tangents from the neighbors (one-sided at the ends)
+        writeln!(
+            out,
+            "    AnimKey_{n} p = clips.get(clip, lo > 0u ? lo - 1u : lo);\n    AnimKey_{n} q = clips.get(clip, min(hi + 1u, cnt - 1u));"
+        )
+        .unwrap();
+        w(out, "    float h = max(b.t - a.t, 1.0e-20);\n    float s = (at - a.t) / h;\n    float s2 = s * s;\n    float s3 = s2 * s;\n");
+        writeln!(
+            out,
+            "    {ty} ma = (b.v - p.v) * (h / max(b.t - p.t, 1.0e-20));\n    {ty} mb = (q.v - a.v) * (h / max(q.t - a.t, 1.0e-20));"
+        )
+        .unwrap();
+        w(
+            out,
+            "    return a.v * (2.0 * s3 - 3.0 * s2 + 1.0) + ma * (s3 - 2.0 * s2 + s) + b.v * (3.0 * s2 - 2.0 * s3) + mb * (s3 - s2);\n}\n",
+        );
+    } else {
+        writeln!(out, "    return anim_mix_{n}(a.v, b.v, (at - a.t) / max(b.t - a.t, 1.0e-20));\n}}").unwrap();
+    }
     let (ev_params, ev_args) = if ch.events() {
         writeln!(out, "// records an AnimEvent for every event key crossed moving from position p0 by d").unwrap();
         writeln!(
@@ -265,22 +284,40 @@ fn channel_module(out: &mut String, schema: &Schema, k: u32) {
     } else {
         ("", false)
     };
-    // animator path: one contribution, no routing
-    writeln!(out, "// advances an animator on its clock and samples its clip: the animator path's contribution").unwrap();
+    // animator path: one contribution, no routing; a crossfade (`next` set) plays both clips
+    // and mixes them by the fade's progress, then switches to the next clip
+    writeln!(out, "// advances an animator on its clock and samples its clip (crossfading into `next` over `fade`").unwrap();
+    writeln!(out, "// seconds of its clock when set): the animator path's contribution").unwrap();
     writeln!(out, "public Anim_{n} anim_animator_{n}(inout Animator_{n} an, Asset<AnimKey_{n}> clips, Frame frame{ev_params})\n{{")
         .unwrap();
     writeln!(out, "    float len = anim_length_{n}(clips, an.clip);").unwrap();
-    w(
-        out,
-        "    float d = frame.dt_of(an.clock) * an.speed;\n    float p0 = an.time;\n    an.time = fab_anim_advance(p0, d, len, an.wrap);\n",
-    );
+    w(out, "    float dc = frame.dt_of(an.clock);\n    float d = dc * an.speed;\n    float p0 = an.time;\n");
+    w(out, "    an.time = fab_anim_advance(p0, d, len, an.wrap);\n");
+    w(out, "    bool fading = an.next != ANIM_NONE;\n    float s = 0.0;\n    float nlen = 0.0;\n    float np0 = 0.0;\n");
+    writeln!(out, "    if (fading)\n    {{\n        nlen = anim_length_{n}(clips, an.next);").unwrap();
+    w(out, "        np0 = an.next_time;\n        an.next_time = fab_anim_advance(np0, d, nlen, an.wrap);\n");
+    w(out, "        an.fade_t += abs(dc);\n        s = an.fade > 0.0 ? min(an.fade_t / an.fade, 1.0) : 1.0;\n    }\n");
     if ev_args {
-        writeln!(out, "    anim_events_{n}(clips, an.clip, p0, d, len, an.wrap, me, ev);").unwrap();
+        // events from the clip that dominates the mix
+        writeln!(out, "    if (fading && s >= 0.5)\n        anim_events_{n}(clips, an.next, np0, d, nlen, an.wrap, me, ev);").unwrap();
+        writeln!(out, "    else\n        anim_events_{n}(clips, an.clip, p0, d, len, an.wrap, me, ev);").unwrap();
     }
     writeln!(out, "    Anim_{n} c = Anim_{n}.zero();").unwrap();
     writeln!(out, "    c.target = {};", if ev_args { "me" } else { "INSTANCE_NULL" }).unwrap();
     writeln!(out, "    c.value = anim_sample_{n}(clips, an.clip, fab_anim_local(an.time, len, an.wrap));").unwrap();
-    w(out, "    c.weight = clips.count(an.clip) > 0u ? an.weight : 0.0;\n    return c;\n}\n");
+    w(out, "    bool has = clips.count(an.clip) > 0u;\n    if (fading && clips.count(an.next) > 0u)\n    {\n");
+    writeln!(out, "        {ty} v = anim_sample_{n}(clips, an.next, fab_anim_local(an.next_time, nlen, an.wrap));").unwrap();
+    let fade = if interp == Interp::Step { "s >= 0.5 ? v : c.value" } else { "anim_mix_{n}(c.value, v, s)" };
+    writeln!(out, "        c.value = has ? {} : v;\n        has = true;\n    }}", fade.replace("{n}", &n)).unwrap();
+    w(out, "    if (fading && s >= 1.0)\n    {\n        an.clip = an.next;\n        an.time = an.next_time;\n");
+    w(out, "        an.next = ANIM_NONE;\n        an.next_time = 0.0;\n        an.fade_t = 0.0;\n    }\n");
+    w(out, "    c.weight = has ? an.weight : 0.0;\n    return c;\n}\n");
+    writeln!(out, "// starts a crossfade of the animator into clip `clip` over `fade` seconds of its clock").unwrap();
+    writeln!(
+        out,
+        "public void anim_crossfade_{n}(inout Animator_{n} an, uint clip, float fade)\n{{\n    an.next = clip;\n    an.next_time = 0.0;\n    an.fade = fade;\n    an.fade_t = 0.0;\n}}"
+    )
+    .unwrap();
     // track path: a contribution routed to the target
     let (tp, ta) = if ev_args { (", CommandBuffer<AnimEvent> ev", true) } else { ("", false) };
     writeln!(out, "// advances a track and records its contribution to the target (the track path)").unwrap();
@@ -314,8 +351,9 @@ fn channel_module(out: &mut String, schema: &Schema, k: u32) {
     w(out, "                next = l;\n                any = true;\n            }\n        }\n        if (!any)\n            break;\n");
     w(out, "        layer = next;\n        first = false;\n");
     match interp {
-        Interp::Linear => {
+        Interp::Linear | Interp::Cubic => {
             writeln!(out, "        {ty} sum = Anim_{n}.zero().value;\n        {ty} add = sum;\n        float w = 0.0;").unwrap();
+
             w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
             writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
             w(
@@ -375,7 +413,8 @@ fn track_jobs(schema: &Schema, tracks: &[bool]) -> String {
         let ch = schema.channel(k);
         let (n, path, _) = channel_names(schema, k);
         let (ep, ea) = if ch.events() { (", [PerSlot(2)] CommandBuffer<AnimEvent> events", ", events") } else { ("", "") };
-        writeln!(out, "[Job(\"anim.track.{path}\")]\n[Phase(\"{}\")]", schema.channel_phase(k)).unwrap();
+        // one page per batch: track slots are small, so the default batches would leave workers idle
+        writeln!(out, "[Job(\"anim.track.{path}\")]\n[Phase(\"{}\")]\n[BatchBytes(4096)]", schema.channel_phase(k)).unwrap();
         writeln!(
             out,
             "void anim_track_job_{n}([Component(\"Track_{n}\")] inout Track_{n} tr, Asset<AnimKey_{n}> clips, Frame frame, [PerSlot(1)] CommandBuffer<Anim_{n}> contribs{ep})\n{{\n    anim_track_{n}(tr, clips, frame, contribs{ea});\n}}\n"
@@ -1250,6 +1289,18 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
                 Err(e) => errs.push(e),
             }
         }
+    }
+    // [After("r")] on a resolver means both of its jobs: also after its track path `r.tracks`
+    let names: Vec<String> = jobs.iter().map(|j| j.decl.name.clone()).collect();
+    for j in &mut jobs {
+        let extra: Vec<String> = j
+            .decl
+            .after
+            .iter()
+            .map(|a| format!("{a}.tracks"))
+            .filter(|t| *t != j.decl.name && names.contains(t) && !j.decl.after.contains(t))
+            .collect();
+        j.decl.after.extend(extra);
     }
     if errs.is_empty() {
         errs = check_resolvers(schema, &jobs, &tracks);

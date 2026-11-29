@@ -82,9 +82,13 @@ Soft contact_soft(Frame frame, bool is_static)
 void find_pairs([Field("Transform.pos")] float3 pos, [Field("Transform.rot")] float4 rot, [Field("Collider.shape")] uint shape,
                 [Field("Collider.extent")] float3 extent, [Field("Collider.radius")] float r, [Field("Collider.group")] uint group,
                 [InstanceId] uint id, [Handle] uint64_t me,
-                Region_physics near, Lookup<Body> bodies, Lookup<Rest> rest, [PerSlot(64)] CommandBuffer<Pair> pairs, float max_radius)
+                Region_physics near, Lookup<Body> bodies, Lookup<Rest> rest, Lookup<Mass> masses, [PerSlot(64)] CommandBuffer<Pair> pairs,
+                float max_radius)
 {
     bool dynamic = bodies.has(me);
+    // a pair needs a body that responds: statics and kinematic bodies never touch each other
+    Mass mm;
+    bool responds = masses.get(me, mm) && mm.inv_mass > 0.0;
     float3 ha = aabb_half(shape, extent, rot);
     // dynamic bodies are at most max_radius large
     float3 e = ha + float3(max_radius + AABB_MARGIN);
@@ -102,6 +106,9 @@ void find_pairs([Field("Transform.pos")] float3 pos, [Field("Transform.rot")] fl
         bool other_static = !bodies.has(hb_);
         if (other_static)
             continue; // statics emit their pairs (and two statics never touch)
+        Mass mo;
+        if (!responds && !(masses.get(hb_, mo) && mo.inv_mass > 0.0))
+            continue;
         if (dynamic)
         {
             // of two dynamic bodies the larger (then the lower id) emits; sleeping bodies do not query
@@ -251,8 +258,9 @@ void narrow([Field("ContactPair.a")] uint64_t a, [Field("ContactPair.b")] uint64
             [Field("Manifold.k3")] inout float4x4 k3, [Field("Manifold.k4")] inout float4x4 k4, [Field("Manifold.state")] inout float4x4 state,
             [Field("Manifold.local_a")] inout float local_a[12], [Field("Manifold.restitution")] out float restitution,
             [Handle] uint64_t me, Lookup<Transform> xf, Lookup<Collider> col, Lookup<Mass> mass, Lookup<Body> body, Lookup<Rest> rest,
-            Lookup<Hull> hulls, [PerSlot(6)] [RecordWords(4)] WorldCommands world)
+            Lookup<Hull> hull_refs, Asset<HullPoint> hull_points, [PerSlot(6)] [RecordWords(4)] WorldCommands world)
 {
+    Hulls hulls = Hulls(hull_refs, hull_points);
     // previous step: points, normal, tangent, impulses (warm starting)
     uint old_n = asuint(k0[0].w);
     float3 old_n_dir = k0[0].xyz;
@@ -325,7 +333,7 @@ void narrow([Field("ContactPair.a")] uint64_t a, [Field("ContactPair.b")] uint64
     k2 = float4x4(0.0);
     k3 = float4x4(0.0);
     k4 = float4x4(0.0);
-    Hull ha, hb;
+    HullShape ha, hb;
     ha.count = 0u;
     hb.count = 0u;
     if (ca.shape == SHAPE_HULL)
@@ -337,17 +345,23 @@ void narrow([Field("ContactPair.a")] uint64_t a, [Field("ContactPair.b")] uint64
     float3 t1 = perp(n);
     float3 t2 = cross(t1, n);
 
+    // dynamic bodies respond; kinematic ones (zero inverse mass) move with their velocity and push
+    // (the solver reads their state but never changes it); statics have neither
     Mass ma, mb;
-    bool da = awake_a && mass.get(a, ma) && ma.inv_mass > 0.0;
-    bool db = awake_b && mass.get(b, mb) && mb.inv_mass > 0.0;
+    bool ma_ = awake_a && mass.get(a, ma);
+    bool mb_ = awake_b && mass.get(b, mb);
+    bool da = ma_ && ma.inv_mass > 0.0;
+    bool db = mb_ && mb.inv_mass > 0.0;
+    bool sa_ = ma_ && body.has(a); // has a state the solver reads
+    bool sb_ = mb_ && body.has(b);
     Body ba, bb;
     float3 va = float3(0.0), wa = float3(0.0), vb = float3(0.0), wb = float3(0.0);
-    if (da && body.get(a, ba))
+    if (sa_ && body.get(a, ba))
     {
         va = ba.state[0].xyz;
         wa = ba.state[1].xyz;
     }
-    if (db && body.get(b, bb))
+    if (sb_ && body.get(b, bb))
     {
         vb = bb.state[0].xyz;
         wb = bb.state[1].xyz;
@@ -361,8 +375,8 @@ void narrow([Field("ContactPair.a")] uint64_t a, [Field("ContactPair.b")] uint64
     c.tangent1 = t1;
     c.friction = sqrt(ca.friction * cb.friction);
     restitution = max(ca.restitution, cb.restitution);
-    c.ref_a = da ? body.resolve(a) : uint3(FAB_NO_REF, 0u, 0u);
-    c.ref_b = db ? body.resolve(b) : uint3(FAB_NO_REF, 0u, 0u);
+    c.ref_a = sa_ ? body.resolve(a) : uint3(FAB_NO_REF, 0u, 0u);
+    c.ref_b = sb_ ? body.resolve(b) : uint3(FAB_NO_REF, 0u, 0u);
     float4 impulses = float4(0.0);
     float3 center_a = float3(0.0);
     float3 center_b = float3(0.0);
@@ -550,7 +564,7 @@ void solve([Field("ContactPair.a")] uint64_t a, [Field("Manifold.k0")] float4x4 
     bool da, db;
     State sa = load_state(bodies, c.ref_a, da);
     State sb = load_state(bodies, c.ref_b, db);
-    Soft soft = contact_soft(frame, !da || !db);
+    Soft soft = contact_soft(frame, c.m_a == 0.0 || c.m_b == 0.0); // statics and kinematic bodies: stiffer
     float inv_h = 1.0 / substep(frame);
     float3 n = c.normal;
     float4 impulse = state[0];
@@ -764,22 +778,23 @@ void restitution([Field("ContactPair.a")] uint64_t a, [Field("Manifold.k0")] flo
 [After("restitution")]
 void finalize([Field("Body.state")] inout float4x4 b, [Field("Transform.pos")] inout float3 pos, [Field("Transform.rot")] inout float4 rot,
               [Component("Mass")] inout Mass ms, [Field("Collider.shape")] uint shape, [Field("Collider.extent")] float3 e, Region_static statics,
-              [Field("Collider.radius")] float radius, Lookup<Hull> hulls, [Handle] uint64_t me, float max_static_radius)
+              [Field("Collider.radius")] float radius, Lookup<Hull> hull_refs, Asset<HullPoint> hull_points, [Handle] uint64_t me, float max_static_radius)
 {
+    Hulls hulls = Hulls(hull_refs, hull_points);
     // continuous collision (P3d-P3e, box3d: non-bullet bodies against statics): a body that moved
     // more than half its core (inscribed radius) this step sweeps its whole shape against the
     // statics, and the step is cut at the first one it would end more than a quarter core inside
     // (shallower overlaps are the contacts' job, and stopping a body early pulls on its joints;
     // after box2d's minimal clipping). The velocity is kept; the contact found next step stops it.
     float3 dp = b[2].xyz;
-    Hull own;
+    HullShape own;
     own.count = 0u;
     own.inner = 0.0;
     if (shape == SHAPE_HULL)
         hulls.get(me, own);
     float core = shape == SHAPE_BOX ? min(e.x, min(e.y, e.z)) : shape == SHAPE_HULL ? own.inner : e.x;
     float len = length(dp);
-    if (len > 0.5 * core)
+    if (len > 0.5 * core && ms.inv_mass > 0.0) // kinematic bodies go where they are moved
     {
         float3 d = dp / len;
         RayHit h;
@@ -853,9 +868,22 @@ void propagate([Field("ContactPair.a")] uint64_t a, [Field("ContactPair.b")] uin
     }
 }
 
+// A kinematic body's velocity lasts one step (spec 09 §5): whatever drives it (an animation
+// resolver, game code) sets it again before the next narrow phase, so it stops when nothing does.
+// Cleared once the step's rest timers and islands have seen it (a moving one keeps bodies awake).
+[Job("kinematic_settle")]
+[Phase("sleep")]
+[With("Kinematic")]
+void kinematic_settle([Field("Body.state")] inout float4x4 b)
+{
+    b[0] = float4(0.0);
+    b[1] = float4(0.0);
+}
+
 [Job("fall_asleep")]
 [Phase("sleep")]
-[Without("Sleeping")]
+[Without("Sleeping, Kinematic")] // a kinematic body stays awake: it wakes what it touches when it moves
+
 void fall_asleep([Component("Rest")] inout Rest r, [Field("Body.state")] inout float4x4 b, [Handle] uint64_t me,
                  [PerSlot(1)] [RecordWords(0)] WorldCommands world)
 {
@@ -992,8 +1020,9 @@ void joint_prepare([Field("JointPair.a")] uint64_t a, [Field("JointPair.b")] uin
     s.inv_mass_b = db ? mb.inv_mass : 0.0;
     s.inv_ia = da ? ma.inv_inertia_world : zero3();
     s.inv_ib = db ? mb.inv_inertia_world : zero3();
-    s.ref_a = da ? body.resolve(a) : uint3(FAB_NO_REF, 0u, 0u);
-    s.ref_b = db ? body.resolve(b) : uint3(FAB_NO_REF, 0u, 0u);
+    // kinematic bodies: their motion counts, their inverse mass is zero
+    s.ref_a = awake_a && body.has(a) && (da || ma.inv_mass == 0.0) ? body.resolve(a) : uint3(FAB_NO_REF, 0u, 0u);
+    s.ref_b = awake_b && body.has(b) && (db || mb.inv_mass == 0.0) ? body.resolve(b) : uint3(FAB_NO_REF, 0u, 0u);
     s.fa_q = qmul(ta.rot, j.frame_a_rot);
     s.fa_p = qrot(ta.rot, j.frame_a_pos);
     s.fb_q = qmul(tb.rot, j.frame_b_rot);

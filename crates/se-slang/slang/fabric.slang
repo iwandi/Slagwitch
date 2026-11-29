@@ -478,6 +478,8 @@ public static const uint WCMD_PUSH = 4u;
 public static const uint WCMD_CLEAR = 5u;
 public static const uint WCMD_REMOVE_AT = 6u;
 public static const uint WCMD_SPAWN = 7u;
+public static const uint WCMD_CLOCK_SCALE = 8u;
+public static const uint WCMD_CLOCK_PAUSE = 9u;
 // id of provisional handles returned by WorldCommands.spawn (in the never-used last id page)
 public static const uint FAB_PROVISIONAL_ID = 0xFFFFFFFEu;
 
@@ -560,6 +562,23 @@ public struct WorldCommands
         uint at;
         if (begin(WCMD_ADD, C.id(), h, C.words(), at))
             C.store(w, at + 4u, v);
+    }
+    // Clocks (spec 09 §3, TQ1): sets the time scale of clock `clock` (a CLOCK_* constant or a
+    // project clock id) against its parent, from the next frame on; game code triggers bullet time
+    // with it. Requests apply in record order (the last one wins); the real clock, unknown clocks
+    // and negative or non-finite scales are ignored.
+    public void set_clock_scale(uint clock, float scale)
+    {
+        uint at;
+        if (begin(WCMD_CLOCK_SCALE, clock, INSTANCE_NULL, 1u, at))
+            w[at + 4u] = asuint(scale);
+    }
+    // Pauses or resumes clock `clock` (and the clocks under it) from the next frame on.
+    public void pause_clock(uint clock, bool paused)
+    {
+        uint at;
+        if (begin(WCMD_CLOCK_PAUSE, clock, INSTANCE_NULL, 1u, at))
+            w[at + 4u] = paused ? 1u : 0u;
     }
     // Spawns an instance of `pattern` (a PATTERN_* constant from schema.slang) with schema
     // defaults at the sync point (P1, spec 08 §4.5). Returns a provisional handle that later
@@ -729,6 +748,7 @@ public static const uint ANIM_CLAMP = 1u;
 public static const uint ANIM_PINGPONG = 2u;
 public static const uint ANIM_BLEND = 0u;    // weighted blend over the layers below
 public static const uint ANIM_ADD = 1u;      // added (rotations: applied) after the layer's blend
+public static const uint ANIM_NONE = 0xFFFFFFFFu; // no clip (an animator's `next` when not crossfading)
 
 // An animator's or track's `time` is its position on the clip's timeline: [0, len] (clamp),
 // [0, len) (loop) or [0, 2 len) (ping-pong, the second half played backwards).

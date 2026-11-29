@@ -102,6 +102,8 @@ pub enum Interp {
     Rotation = 1,
     /// The key at or before the time (integers, flags, InstanceRefs).
     Step = 2,
+    /// Like Linear, through the keys on a Catmull-Rom curve (tangents from the neighbor keys).
+    Cubic = 3,
 }
 
 impl Interp {
@@ -110,6 +112,7 @@ impl Interp {
             0 => Interp::Linear,
             1 => Interp::Rotation,
             2 => Interp::Step,
+            3 => Interp::Cubic,
             _ => return None,
         })
     }

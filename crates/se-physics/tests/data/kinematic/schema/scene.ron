@@ -1,0 +1,17 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(
+    components: {
+        "Transform": (
+            fields: [
+                (name: "pos", ty: F32x3),
+                (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+                (name: "scale", ty: F32x3, default: [1.0, 1.0, 1.0]),
+            ],
+        ),
+        "Renderable": (fields: [ (name: "mesh", ty: U32), (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]) ]),
+    },
+    animation: {
+        "Transform.pos": (interp: Linear),
+        "Transform.rot": (interp: Rotation),
+    },
+)

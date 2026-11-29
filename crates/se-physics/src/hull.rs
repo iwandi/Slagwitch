@@ -6,7 +6,24 @@
 //! frame into the body's transform.
 
 /// Vertices a hull may have (the `Hull` component holds 32 points).
-pub const MAX_HULL_POINTS: usize = 32;
+pub const MAX_HULL_POINTS: usize = 64;
+
+/// Every hull built in this process, by id: its points (A0: jobs read them from a `HullPoint` asset
+/// blob with the same id; `sync_hulls` uploads the ones an executor does not have yet).
+static REGISTRY: std::sync::Mutex<Vec<Vec<[f32; 3]>>> = std::sync::Mutex::new(Vec::new());
+
+/// Uploads the points of every hull built so far that `ex` does not have yet, so blob ids equal
+/// hull ids. Call it after building hulls and before the frames that simulate them
+/// (`configure` calls it too).
+pub fn sync_hulls(ex: &mut se_exec::Executor) -> Result<(), String> {
+    let ty = ex.asset_type("HullPoint").ok_or("the physics module's HullPoint asset type is missing")?;
+    let have = ex.assets(ty).map_or(0, |s| s.len());
+    let all = REGISTRY.lock().unwrap();
+    for pts in &all[have.min(all.len())..] {
+        ex.add_asset_of("HullPoint", pts).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct Hull {
@@ -22,6 +39,8 @@ pub struct Hull {
     pub inertia: [f32; 3],
     /// Radius of the largest sphere at the center inside the hull (continuous collision core).
     pub inner: f32,
+    /// Id of the hull's point blob (`Hull.points`), the same in every executor (`sync_hulls`).
+    pub id: u32,
 }
 
 type V = [f64; 3];
@@ -213,8 +232,15 @@ impl Hull {
                 dot(n, q[0]) / len(n)
             })
             .fold(f64::MAX, f64::min);
+        let id = {
+            let mut r = REGISTRY.lock().unwrap();
+            r.push(pts.clone());
+            r.len() as u32 - 1
+        };
         Ok(Hull {
+            id,
             points: pts,
+
             triangles,
             center: center.map(|c| c as f32),
             rotation: quat_of(r),
@@ -288,9 +314,9 @@ mod tests {
     #[test]
     fn hulls_reject_flat_and_oversized_point_sets() {
         assert!(Hull::new(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]).is_err());
-        let ring: Vec<[f32; 3]> = (0..40)
+        let ring: Vec<[f32; 3]> = (0..80)
             .map(|k| {
-                let a = k as f32 * 0.157;
+                let a = k as f32 * 0.0785;
                 [a.cos(), (k % 2) as f32, a.sin()]
             })
             .collect();
