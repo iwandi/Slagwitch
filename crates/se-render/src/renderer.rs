@@ -1,5 +1,5 @@
-//! The M8a renderer (spec 07 §3–§6): fabric mirror upload, GPU instance cull, task/mesh-shader
-//! meshlet draw. The CPU work per frame is independent of the instance count except for the
+//! The M8a renderer (spec 07 §3–§6): fabric mirror upload, GPU instance cull, compute meshlet
+//! cull, mesh-shader draw. The CPU work per frame is independent of the instance count except for the
 //! mirror sync (changed pages only); everything per instance runs on the GPU.
 use crate::gpu::{self, Buffer, Gpu, Image, Mem};
 use crate::mesh::{MAX_MESHLETS, Mesh, Meshlet, Vertex};
@@ -16,7 +16,17 @@ const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const OFFSCREEN: vk::Format = vk::Format::R8G8B8A8_SRGB;
 /// Draw records are 12 words (render.slang `Draw`).
 const DRAW_BYTES: u64 = 48;
+/// Items are (draw, meshlet) word pairs, one per mesh workgroup (render.slang `items`).
+const ITEM_BYTES: u64 = 8;
+/// Indirect words: meshlet-cull grid, stats, draw count, mesh grid, item count (render.slang).
+const INDIRECT_INIT: [u32; 12] = [0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0];
+/// Byte offset of the mesh workgroup grid in the indirect buffer (render.slang `MESH_GRID`).
+const MESH_GRID_OFFSET: u64 = 32;
+/// Workgroups per grid row: devices wrap the X count at 2^16 whatever they report (render.slang `GRID_ROW`).
+const GRID_ROW: u32 = 65535;
 const PROBE_WORDS: usize = 16;
+/// Storage-buffer bindings of the scene set (render.slang bindings 0..10).
+const BINDINGS: u32 = 11;
 
 pub struct RenderConfig {
     /// Khronos validation layer (if installed).
@@ -62,7 +72,7 @@ pub struct Culling {
 pub struct GpuStats {
     /// Instances the cull passed (draws).
     pub dispatched: u32,
-    /// Task workgroups that drew an instance (equals `dispatched`; only with `Renderer::stats`).
+    /// Draws the meshlet cull processed (equals `dispatched`; only with `Renderer::stats`).
     pub visible: u32,
     pub meshlets_in: u32,
     pub meshlets_drawn: u32,
@@ -101,6 +111,7 @@ struct View {
     cull_row: u32,
     lod_scale: f32,
     lod_px: f32,
+    item_capacity: u32,
 }
 
 #[repr(C)]
@@ -128,6 +139,7 @@ struct FrameRes {
     mirror: Buffer,
     view: Buffer,
     draws: Buffer,
+    items: Buffer,
     indirect: Buffer,
     stats: Buffer,
     queries: vk::QueryPool,
@@ -156,6 +168,8 @@ pub struct Renderer {
     desc_pool: vk::DescriptorPool,
     cull: vk::Pipeline,
     finalize: vk::Pipeline,
+    meshlet_cull: vk::Pipeline,
+    finalize_items: vk::Pipeline,
     probe_pipe: vk::Pipeline,
     draw: vk::Pipeline,
     geometry: [Buffer; 5],
@@ -166,12 +180,13 @@ pub struct Renderer {
     transform: u32,
     renderable: u32,
     mesh_count: u32,
-    max_tasks: u32,
+    /// Mesh workgroups one indirect draw can launch: the cap on (draw, meshlet) items per frame.
+    max_items: u32,
     pub culling: Culling,
     /// Projected radius (pixels) below which the next coarser level is drawn; halves per
     /// level. 0 disables LOD.
     pub lod_px: f32,
-    /// Count task groups, meshlets and triangles on the GPU (`GpuStats`): contended atomics per
+    /// Count culled draws, meshlets and triangles on the GPU (`GpuStats`): contended atomics per
     /// workgroup. The draw count (`dispatched`) and GPU time are always measured.
     pub stats: bool,
     frame: u64,
@@ -202,12 +217,8 @@ impl Renderer {
         let mut mesh_props = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut mesh_props);
         unsafe { gpu.instance.get_physical_device_properties2(gpu.pdev, &mut props2) };
-        // rows of 65535 (render.slang TASK_ROW): the X count wraps at 2^16 on some drivers whatever they report
-        // in draws: 32 per task workgroup (render.slang TASK_DRAWS)
-        let max_tasks = mesh_props
-            .max_task_work_group_total_count
-            .min(mesh_props.max_task_work_group_count[1].saturating_mul(65535))
-            .saturating_mul(32);
+        // mesh grid rows of GRID_ROW workgroups, one per item
+        let max_items = mesh_props.max_mesh_work_group_total_count.min(mesh_props.max_mesh_work_group_count[1].saturating_mul(GRID_ROW));
 
         // ---- geometry pool -----------------------------------------------------------------------
         let (mut infos, mut mls, mut mverts, mut mtris, mut verts) =
@@ -261,11 +272,8 @@ impl Renderer {
         ];
 
         // ---- pipelines -------------------------------------------------------------------------------
-        let stages = vk::ShaderStageFlags::COMPUTE
-            | vk::ShaderStageFlags::TASK_EXT
-            | vk::ShaderStageFlags::MESH_EXT
-            | vk::ShaderStageFlags::FRAGMENT;
-        let bindings: Vec<_> = (0..10)
+        let stages = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT;
+        let bindings: Vec<_> = (0..BINDINGS)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -282,7 +290,7 @@ impl Renderer {
             let layout = d
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None)
                 .map_err(|e| format!("{e:?}"))?;
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 10 * FRAMES as u32 }];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: BINDINGS * FRAMES as u32 }];
             let desc_pool = d
                 .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(FRAMES as u32).pool_sizes(&sizes), None)
                 .map_err(|e| format!("{e:?}"))?;
@@ -307,6 +315,8 @@ impl Renderer {
         };
         let cull = compute(c"cullMain")?;
         let finalize = compute(c"finalizeMain")?;
+        let meshlet_cull = compute(c"meshletCullMain")?;
+        let finalize_items = compute(c"finalizeItemsMain")?;
         let probe_pipe = compute(c"probeMain")?;
 
         // ---- target ------------------------------------------------------------------------------
@@ -348,8 +358,9 @@ impl Renderer {
                     mirror: gpu.buffer(1 << 20, ssbo, Mem::Upload)?,
                     view: gpu.buffer(std::mem::size_of::<View>() as u64, ssbo, Mem::Upload)?,
                     draws: gpu.buffer(DRAW_BYTES * 1024, ssbo, Mem::Device)?,
+                    items: gpu.buffer(ITEM_BYTES * 1024 * MAX_MESHLETS as u64, ssbo, Mem::Device)?,
                     indirect: gpu.buffer(
-                        32,
+                        std::mem::size_of_val(&INDIRECT_INIT) as u64,
                         ssbo | vk::BufferUsageFlags::INDIRECT_BUFFER
                             | vk::BufferUsageFlags::TRANSFER_DST
                             | vk::BufferUsageFlags::TRANSFER_SRC,
@@ -380,6 +391,8 @@ impl Renderer {
             desc_pool,
             cull,
             finalize,
+            meshlet_cull,
+            finalize_items,
             probe_pipe,
             draw,
             geometry,
@@ -390,7 +403,7 @@ impl Renderer {
             transform,
             renderable,
             mesh_count: meshes.len() as u32,
-            max_tasks,
+            max_items,
             culling: Culling { instance_frustum: true, meshlet_frustum: true, meshlet_cone: true },
             lod_px: 48.0,
             stats: false,
@@ -401,7 +414,7 @@ impl Renderer {
             r.write_set(k);
         }
         eprintln!(
-            "se-render: {} (validation {}), mirror memory {}, scene shader {compile_ms:.0} ms, draws <= {}",
+            "se-render: {} (validation {}), mirror memory {}, scene shader {compile_ms:.0} ms, meshlets <= {} per frame",
             r.gpu.name,
             if r.gpu.validation { "on" } else { "off" },
             if r.frames[0].mirror.device_local {
@@ -409,7 +422,7 @@ impl Renderer {
             } else {
                 "host (no resizable BAR: the GPU reads over the bus)"
             },
-            r.max_tasks
+            r.max_items
         );
         Ok(r)
     }
@@ -434,6 +447,7 @@ impl Renderer {
             &f.draws,
             &f.indirect,
             &self.probe,
+            &f.items,
         ];
         let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
             bufs.iter().map(|b| [vk::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: vk::WHOLE_SIZE }]).collect();
@@ -481,6 +495,12 @@ impl Renderer {
             fr.draws = self.gpu.buffer((ids * DRAW_BYTES).next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
             changed = true;
         }
+        let items = (ids * MAX_MESHLETS as u64).min(self.max_items as u64) * ITEM_BYTES;
+        if fr.items.size < items {
+            self.gpu.destroy_buffer(&fr.items);
+            fr.items = self.gpu.buffer(items.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
+            changed = true;
+        }
         if changed {
             self.mirror.invalidate_copy(k);
             self.write_set(k);
@@ -495,7 +515,8 @@ impl Renderer {
         let gx = groups.min(65535);
         let aspect = self.extent.width as f32 / self.extent.height.max(1) as f32;
         let (vp, planes) = view_projection(cam, aspect);
-        let capacity = ((self.frames[k].draws.size / DRAW_BYTES) as u32).min(self.max_tasks);
+        let capacity = (self.frames[k].draws.size / DRAW_BYTES).min(u32::MAX as u64) as u32;
+        let item_capacity = ((self.frames[k].items.size / ITEM_BYTES) as u32).min(self.max_items);
         View {
             vp,
             planes,
@@ -514,6 +535,7 @@ impl Renderer {
             cull_row: gx * 64,
             lod_scale: 0.5 * self.extent.height as f32 / (cam.fov_y * 0.5).tan(),
             lod_px: self.lod_px,
+            item_capacity,
         }
     }
 
@@ -615,8 +637,8 @@ impl Renderer {
                 .unwrap();
             d.cmd_reset_query_pool(cmd, fr.queries, 0, 2);
             d.cmd_write_timestamp2(cmd, S::TOP_OF_PIPE, fr.queries, 0);
-            // indirect = (0 task groups, 1, 1), stats zeroed
-            d.cmd_update_buffer(cmd, fr.indirect.buffer, 0, as_bytes(&[0u32, 1, 1, 0, 0, 0, 0, 0]));
+            // indirect = empty grids, stats and counts zeroed
+            d.cmd_update_buffer(cmd, fr.indirect.buffer, 0, as_bytes(&INDIRECT_INIT));
             gpu::memory_barrier(
                 d,
                 cmd,
@@ -631,23 +653,30 @@ impl Renderer {
             if groups > 0 {
                 d.cmd_dispatch(cmd, gx, groups.div_ceil(gx), 1);
             }
-            // task grid from the draw count
-            gpu::memory_barrier(
-                d,
-                cmd,
-                (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
-                (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
-            );
+            let compute_rw = (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE);
+            let compute_w = (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE);
+            // meshlet-cull grid from the draw count
+            gpu::memory_barrier(d, cmd, compute_w, compute_rw);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.finalize);
             d.cmd_dispatch(cmd, 1, 1, 1);
             gpu::memory_barrier(
                 d,
                 cmd,
-                (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE),
-                (
-                    S::DRAW_INDIRECT | S::TASK_SHADER_EXT | S::MESH_SHADER_EXT,
-                    A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
-                ),
+                compute_w,
+                (S::DRAW_INDIRECT | S::COMPUTE_SHADER, A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
+            );
+            // meshlet cull: (draw, meshlet) items
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.meshlet_cull);
+            d.cmd_dispatch_indirect(cmd, fr.indirect.buffer, 0);
+            // mesh grid from the item count
+            gpu::memory_barrier(d, cmd, compute_w, compute_rw);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.finalize_items);
+            d.cmd_dispatch(cmd, 1, 1, 1);
+            gpu::memory_barrier(
+                d,
+                cmd,
+                compute_w,
+                (S::DRAW_INDIRECT | S::MESH_SHADER_EXT, A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE),
             );
             // meshlet draw
             gpu::barrier(
@@ -699,10 +728,10 @@ impl Renderer {
             d.cmd_set_scissor(cmd, 0, &[area]);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.draw);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[fr.set], &[]);
-            self.gpu.mesh_fn.cmd_draw_mesh_tasks_indirect(cmd, fr.indirect.buffer, 0, 1, 12);
+            self.gpu.mesh_fn.cmd_draw_mesh_tasks_indirect(cmd, fr.indirect.buffer, MESH_GRID_OFFSET, 1, 12);
             d.cmd_end_rendering(cmd);
             // stats readback
-            gpu::memory_barrier(d, cmd, (S::TASK_SHADER_EXT | S::MESH_SHADER_EXT, A::SHADER_STORAGE_WRITE), (S::COPY, A::TRANSFER_READ));
+            gpu::memory_barrier(d, cmd, (S::COMPUTE_SHADER | S::MESH_SHADER_EXT, A::SHADER_STORAGE_WRITE), (S::COPY, A::TRANSFER_READ));
             d.cmd_copy_buffer(cmd, fr.indirect.buffer, fr.stats.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 32 }]);
             let after = (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE);
             let xfer = (L::TRANSFER_SRC_OPTIMAL, S::COPY, A::TRANSFER_READ);
@@ -855,7 +884,7 @@ impl Drop for Renderer {
                 g.device.destroy_fence(f.fence, None);
                 g.device.destroy_semaphore(f.image_ready, None);
                 g.device.destroy_query_pool(f.queries, None);
-                for b in [&f.mirror, &f.view, &f.draws, &f.indirect, &f.stats] {
+                for b in [&f.mirror, &f.view, &f.draws, &f.items, &f.indirect, &f.stats] {
                     g.destroy_buffer(b);
                 }
             }
@@ -864,6 +893,8 @@ impl Drop for Renderer {
             }
             g.device.destroy_pipeline(self.cull, None);
             g.device.destroy_pipeline(self.finalize, None);
+            g.device.destroy_pipeline(self.meshlet_cull, None);
+            g.device.destroy_pipeline(self.finalize_items, None);
             g.device.destroy_pipeline(self.probe_pipe, None);
             g.device.destroy_pipeline(self.draw, None);
             g.device.destroy_pipeline_layout(self.layout, None);
@@ -887,7 +918,6 @@ fn create_draw_pipeline(
     format: vk::Format,
 ) -> Result<vk::Pipeline, String> {
     let stages = [
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::TASK_EXT).module(module).name(c"taskMain"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::MESH_EXT).module(module).name(c"meshMain"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(module).name(c"fragMain"),
     ];

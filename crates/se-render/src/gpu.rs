@@ -168,7 +168,6 @@ impl Gpu {
             let core = f2.features;
             let need = [
                 ("meshShader", mesh.mesh_shader),
-                ("taskShader", mesh.task_shader),
                 ("scalarBlockLayout", f12.scalar_block_layout),
                 ("timelineSemaphore", f12.timeline_semaphore),
                 ("storageBuffer8BitAccess", f12.storage_buffer8_bit_access),
@@ -184,7 +183,7 @@ impl Gpu {
                 return Err(format!("{name}: missing device features {missing:?}"));
             }
 
-            let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
+            let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .scalar_block_layout(true)

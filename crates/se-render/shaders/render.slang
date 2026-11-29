@@ -2,12 +2,17 @@
 // schema.slang: the cull reads Transform and Renderable straight from the fabric mirror with the
 // same generated loaders the CPU jobs use (G1), walking the mirrored page tables by id (§4.1).
 //
-//   cullMain   compute, one thread per instance id: frustum test of the mesh's bounding sphere,
-//              appends a Draw and bumps the task-group count of the indirect dispatch
-//   taskMain   one workgroup per visible instance, one thread per meshlet (<= 32 per mesh):
-//              frustum + normal-cone culling, surviving meshlets go to the payload
-//   meshMain   one workgroup per meshlet, one thread per vertex (<= 64 vertices, <= 124 triangles)
-//   fragMain   lambert + hemisphere ambient
+//   cullMain           compute, one thread per instance id: frustum test of the mesh's bounding
+//                      sphere, appends a Draw
+//   finalizeMain       the draw count -> the meshlet-cull dispatch grid
+//   meshletCullMain    compute, one thread per draw: frustum + normal-cone culling of its meshlets
+//                      (<= 32 per mesh), survivors appended to `items` as (draw, meshlet)
+//   finalizeItemsMain  the item count -> the mesh workgroup grid
+//   meshMain           one workgroup per item, one thread per vertex (<= 64 vertices, <= 124 triangles)
+//   fragMain           lambert + hemisphere ambient
+//
+// No task shader: on an NVIDIA RTX 4070 Ti (driver 596.49) mesh workgroups read task payload
+// values the task shader never wrote, even for a 132-byte payload written by one invocation.
 import fabric;
 import schema;
 
@@ -29,6 +34,7 @@ public struct View
     uint cull_row;       // ids per row of the 2D cull dispatch
     float lod_scale;     // projected radius in pixels = radius * lod_scale / distance
     float lod_px;        // level l + 1 is used below lod_px / 2^l pixels (0: no LOD)
+    uint item_capacity;  // (draw, meshlet) items that fit `items` and one mesh dispatch
 };
 
 public struct MeshInfo
@@ -65,8 +71,9 @@ public struct Draw
     uint color;          // rgba8 unorm
 };
 
-// indirect[0..3]: task-group grid (x, y, z) written by finalizeMain; [3..7] stats: task groups
-// run, meshlets in, meshlets drawn, triangles drawn; [7]: draws appended by the cull
+// indirect[0..3]: meshlet-cull grid (x, y, z) written by finalizeMain; [3..7] stats: draws culled
+// by meshlet, meshlets in, meshlets drawn, triangles drawn; [7]: draws appended by the cull;
+// [8..11]: mesh workgroup grid written by finalizeItemsMain; [11]: items appended by the meshlet cull
 [[vk::binding(0, 0)]] StructuredBuffer<uint> fab;
 [[vk::binding(1, 0)]] StructuredBuffer<View> view;
 [[vk::binding(2, 0)]] StructuredBuffer<MeshInfo> meshes;
@@ -77,14 +84,19 @@ public struct Draw
 [[vk::binding(7, 0)]] RWStructuredBuffer<Draw> draws;
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> indirect;
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> probe_out;
+[[vk::binding(10, 0)]] RWStructuredBuffer<uint2> items; // (draw, meshlet) per mesh workgroup
 
 static const uint STAT_VISIBLE = 3u;
 static const uint STAT_MESHLETS_IN = 4u;
 static const uint STAT_MESHLETS_OUT = 5u;
 static const uint STAT_TRIANGLES = 6u;
 static const uint DRAW_COUNT = 7u;
-// task workgroups per grid row: devices wrap the X count at 2^16 whatever they report
-static const uint TASK_ROW = 65535u;
+static const uint MESH_GRID = 8u;
+static const uint ITEM_COUNT = 11u;
+// workgroups per grid row: devices wrap the X count at 2^16 whatever they report
+static const uint GRID_ROW = 65535u;
+// meshlet-cull threads per workgroup, one per draw
+static const uint CULL_DRAWS = 64u;
 
 // ---- math --------------------------------------------------------------------------------------
 float3 qrot(float4 q, float3 v)
@@ -179,18 +191,33 @@ void cullMain(uint3 dtid : SV_DispatchThreadID)
         draws[i] = d;
 }
 
-// ---- task grid: draws -> (x, y) task workgroups of TASK_DRAWS draws each ------------------------
+// ---- grids: counts -> (x, y) workgroups in rows of GRID_ROW --------------------------------------
+void write_grid(uint at, uint groups)
+{
+    uint x = min(groups, GRID_ROW);
+    indirect[at] = x;
+    indirect[at + 1u] = x == 0u ? 1u : (groups + x - 1u) / x;
+    indirect[at + 2u] = 1u;
+}
+
+// draws -> meshlet-cull workgroups of CULL_DRAWS draws each
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void finalizeMain()
 {
     uint n = min(indirect[DRAW_COUNT], view[0].draw_capacity);
     indirect[DRAW_COUNT] = n;
-    uint groups = (n + TASK_DRAWS - 1u) / TASK_DRAWS;
-    uint x = min(groups, TASK_ROW);
-    indirect[0] = x;
-    indirect[1] = x == 0u ? 1u : (groups + x - 1u) / x;
-    indirect[2] = 1u;
+    write_grid(0u, (n + CULL_DRAWS - 1u) / CULL_DRAWS);
+}
+
+// items -> one mesh workgroup each
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void finalizeItemsMain()
+{
+    uint n = min(indirect[ITEM_COUNT], view[0].item_capacity);
+    indirect[ITEM_COUNT] = n;
+    write_grid(MESH_GRID, n);
 }
 
 // ---- mirror probe (tests) ----------------------------------------------------------------------
@@ -230,48 +257,42 @@ void probeMain(uint3 dtid : SV_DispatchThreadID)
     probe_out[o] = flags;
 }
 
-// ---- task: meshlet culling ---------------------------------------------------------------------
-// One workgroup per TASK_DRAWS draws, one thread per draw: each thread culls its draw's meshlets
-// (<= 32) and appends the survivors as (draw in group << 27 | meshlet) to the payload. Few,
-// well-filled task workgroups instead of one per instance.
-static const uint TASK_DRAWS = 32u;
+// ---- meshlet culling ---------------------------------------------------------------------------
+// One thread per draw: it culls its draw's meshlets (<= 32, one bit each in `keep_mask`) and
+// appends the survivors to `items`. One global atomic per workgroup, none per meshlet.
+groupshared uint mc_count;
+groupshared uint mc_base;
+groupshared uint mc_visible;
+groupshared uint mc_in;
 
-struct Payload
+[shader("compute")]
+[numthreads(CULL_DRAWS, 1, 1)]
+void meshletCullMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
-    uint base;
-    uint items[TASK_DRAWS * 32];
-};
-
-groupshared Payload pl;
-groupshared uint pl_count;
-
-[shader("amplification")]
-[numthreads(TASK_DRAWS, 1, 1)]
-void taskMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
-{
-    uint base = (gid.y * indirect[0] + gid.x) * TASK_DRAWS;
-    uint di = base + tid;
+    uint di = (gid.y * indirect[0] + gid.x) * CULL_DRAWS + tid;
     bool valid = di < indirect[DRAW_COUNT];
     View v = view[0];
     if (tid == 0u)
     {
-        pl_count = 0u;
-        pl.base = base;
+        mc_count = 0u;
+        mc_visible = 0u;
+        mc_in = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     uint count = 0u;
-    uint kept = 0u;
+    uint first = 0u;
+    uint keep_mask = 0u;
     if (valid)
     {
         Draw d = draws[di];
         MeshInfo m = meshes[d.mesh];
         count = m.meshlet_count;
+        first = m.meshlet_offset;
         float s = max3(abs(d.scale));
         bool uniform_scale = abs(d.scale.x - d.scale.y) + abs(d.scale.y - d.scale.z) < 1e-3 * s;
         for (uint k = 0u; k < count; ++k)
         {
-            uint mi = m.meshlet_offset + k;
-            Meshlet ml = meshlets[mi];
+            Meshlet ml = meshlets[first + k];
             float3 c = d.pos + qrot(d.rot, ml.sphere.xyz * d.scale);
             float r = ml.sphere.w * s;
             bool keep = (v.flags & 2u) == 0u || sphere_visible(v, c, r);
@@ -284,29 +305,41 @@ void taskMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
                     keep = false;
             }
             if (keep)
-            {
-                uint at;
-                InterlockedAdd(pl_count, 1u, at);
-                pl.items[at] = (tid << 27) | mi;
-                kept += 1u;
-            }
+                keep_mask |= 1u << k;
+        }
+    }
+    // this thread's slots within the workgroup, then the workgroup's slots in `items`
+    uint kept = countbits(keep_mask);
+    uint local = 0u;
+    if (kept > 0u)
+        InterlockedAdd(mc_count, kept, local);
+    if (valid && (v.flags & 8u) != 0u)
+    {
+        InterlockedAdd(mc_visible, 1u);
+        InterlockedAdd(mc_in, count);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u)
+    {
+        uint base = 0u;
+        if (mc_count > 0u)
+            InterlockedAdd(indirect[ITEM_COUNT], mc_count, base);
+        mc_base = base;
+        if ((v.flags & 8u) != 0u)
+        {
+            InterlockedAdd(indirect[STAT_VISIBLE], mc_visible);
+            InterlockedAdd(indirect[STAT_MESHLETS_IN], mc_in);
+            InterlockedAdd(indirect[STAT_MESHLETS_OUT], mc_count);
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    uint n = pl_count;
-    if ((v.flags & 8u) != 0u)
+    uint at = mc_base + local;
+    for (uint mask = keep_mask; mask != 0u; mask &= mask - 1u)
     {
-        uint vis = WaveActiveCountBits(valid);
-        uint cin = WaveActiveSum(count);
-        uint cout = WaveActiveSum(kept);
-        if (WaveIsFirstLane())
-        {
-            InterlockedAdd(indirect[STAT_VISIBLE], vis);
-            InterlockedAdd(indirect[STAT_MESHLETS_IN], cin);
-            InterlockedAdd(indirect[STAT_MESHLETS_OUT], cout);
-        }
+        if (at < v.item_capacity) // over the dispatch limit: finalizeItemsMain clamps the count
+            items[at] = uint2(di, first + firstbitlow(mask));
+        at += 1u;
     }
-    DispatchMesh(n, 1, 1, pl);
 }
 
 // ---- mesh --------------------------------------------------------------------------------------
@@ -320,11 +353,18 @@ struct VOut
 [shader("mesh")]
 [outputtopology("triangle")]
 [numthreads(64, 1, 1)]
-void meshMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Payload p, OutputVertices<VOut, 64> verts, OutputIndices<uint3, 124> tris)
+void meshMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID, OutputVertices<VOut, 64> verts, OutputIndices<uint3, 124> tris)
 {
-    uint item = p.items[gid.x];
-    Meshlet ml = meshlets[item & 0x7FFFFFFu];
-    Draw d = draws[p.base + (item >> 27)];
+    // the last grid row can run past the item count
+    uint idx = gid.y * indirect[MESH_GRID] + gid.x;
+    if (idx >= indirect[ITEM_COUNT])
+    {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+    uint2 item = items[idx];
+    Meshlet ml = meshlets[item.y];
+    Draw d = draws[item.x];
     View v = view[0];
     SetMeshOutputCounts(ml.vertex_count, ml.triangle_count);
     if (tid < ml.vertex_count)

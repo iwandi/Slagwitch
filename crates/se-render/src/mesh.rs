@@ -4,7 +4,7 @@
 
 pub const MAX_VERTICES: usize = 64;
 pub const MAX_TRIANGLES: usize = 124;
-/// A mesh is one task workgroup (one thread per meshlet) in M8a.
+/// A draw's meshlets are one 32-bit keep mask in the meshlet cull (render.slang `meshletCullMain`).
 pub const MAX_MESHLETS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -65,7 +65,8 @@ All questions from draft v0.1 were decided on 2026-11-28.
 | **D10** | Default write-conflict granularity | **Field level**; `write_granularity: Component` to coarsen | 01 §7, 03 §4.1 |
 | **D11** | Vector fields: vector columns or lane-split scalar columns? (was Q11) | **Vector columns** (`f32x3` = 12 B, C layout). Lane-split not needed (S4b) | 01 §3, 02 §2.3 |
 | **D12** | CPU kernel compiler (was Q12) | **slang-llvm built from source** (Slang 2026.8 + LLVM 21.1.2) **with the scalarizer patch**, for JIT and AOT; `-emit-cpu-via-llvm -fvk-use-c-layout`. MSVC not used for kernels. Refines D5 | 02 §2.1, 04 §2 |
-| **D13** | Primary scene draw path (was Q15) | **Mesh shaders** (`VK_EXT_mesh_shader`, task + mesh) over **meshlets** stored from import onward; no fallback path in v1. Advanced meshlet strategies (two-pass occlusion, visibility buffer, cluster LOD, software raster) later | 07 §2, §6 |
+| **D13** | Primary scene draw path (was Q15) | **Mesh shaders** (`VK_EXT_mesh_shader`) over **meshlets** stored from import onward; no fallback path in v1. Advanced meshlet strategies (two-pass occlusion, visibility buffer, cluster LOD, software raster) later. Meshlet culling: see D14 | 07 §2, §6 |
+| **D14** | Where meshlet culling runs | **Compute pass** writing `(draw, meshlet)` items; mesh shaders read them directly, **no task shaders**. On an RTX 4070 Ti (driver 596.49) mesh workgroups read task-payload values the task shader never wrote (valid SPIR-V, clean validation, any payload size), so most of the scene was missing. The compute path was also 2.7× faster there (1M instances: 0.97 vs 2.7 ms GPU). Refines D13 (2026-11-29) | 07 §6.2, §11 |
 
 ## 5. Open questions
 

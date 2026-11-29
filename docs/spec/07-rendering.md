@@ -14,7 +14,7 @@ Rendering is **GPU-resident**. Render-relevant fabric data is mirrored into GPU 
 
 **G3 — Copy changes, not frames.** Only columns whose `write_version` changed since the last upload cross the bus (01 §7).
 
-**G4 — GPU decides what to draw.** Instance culling runs as GPU compute jobs, and meshlet culling runs in task shaders. Mesh shaders emit the triangles (D13). The CPU records a fixed, tiny command buffer per frame.
+**G4 — GPU decides what to draw.** Instance culling and meshlet culling run as GPU compute jobs. Mesh shaders emit the triangles (D13, D14). The CPU records a fixed, tiny command buffer per frame.
 
 **G5 — Passes are jobs.** Render and GPU-compute passes are Slang entry points with attributes. The glue's graph solver (03 §4) orders them and derives barriers from their access sets.
 
@@ -33,7 +33,7 @@ Required device features (all core in Vulkan 1.3/1.4, all present on the dev GPU
 | `descriptorIndexing` (runtime arrays, partially bound, update-after-bind) | Bindless textures and samplers |
 | `dynamicRendering`, `synchronization2` | Render passes without render-pass objects; explicit barriers |
 | `timelineSemaphore` | CPU/GPU frame and upload synchronization |
-| `meshShader` + `taskShader` (`VK_EXT_mesh_shader`) | **Primary draw path** (D13, §6): task-shader meshlet culling, mesh-shader output, `vkCmdDrawMeshTasksIndirectCountEXT` |
+| `meshShader` (`VK_EXT_mesh_shader`) | **Primary draw path** (D13, §6): compute meshlet culling, mesh-shader output, `vkCmdDrawMeshTasksIndirectEXT`. Task shaders are not used (D14) |
 | `drawIndirectCount`, `shaderDrawParameters` | GPU-generated dispatch/draw counts; vertex-path passes (fullscreen, debug) |
 | `shaderInt64`, `storageBuffer8/16BitAccess` | Pointers and packed fields |
 | `sparseBinding`, `sparseResidencyBuffer`, optional | Sparse mirror arena (§4.1) |
@@ -147,7 +147,7 @@ Render(
 
 ## 6. GPU-driven draw path: mesh shaders (D13)
 
-Geometry is drawn **only through task and mesh shaders** (`VK_EXT_mesh_shader`). Every mesh is stored as **meshlets** from import onward, so later meshlet-based strategies (§6.4) build on the same data. The classic vertex/index path is kept only for fullscreen, debug and UI passes, not for scene geometry.
+Geometry is drawn **only through mesh shaders** (`VK_EXT_mesh_shader`); meshlet culling runs in compute, not in task shaders (D14). Every mesh is stored as **meshlets** from import onward, so later meshlet-based strategies (§6.4) build on the same data. The classic vertex/index path is kept only for fullscreen, debug and UI passes, not for scene geometry.
 
 Dev GPU limits (RX 9070 XT, `VkPhysicalDeviceMeshShaderPropertiesEXT`): mesh workgroup ≤ 256 invocations, ≤ 256 output vertices and ≤ 256 primitives, task workgroup ≤ 1024 invocations, task payload ≤ 16 KiB. It prefers **local-invocation vertex output** (one thread per vertex) and **compact vertex output**.
 
@@ -166,9 +166,9 @@ Dev GPU limits (RX 9070 XT, `VkPhysicalDeviceMeshShaderPropertiesEXT`): mesh wor
 
 ### 6.2 Passes
 
-1. **Instance cull** (GPU compute job over mirrored fabric segments): frustum test of `Bounds` under `Transform`, LOD selection from distance. Visible instances are appended to `visible` as `{ instance id, mesh lod, meshlet range }`, and a task-dispatch count is written.
-2. **Task shader** (`vkCmdDrawMeshTasksIndirectCountEXT`, one task workgroup per visible instance × meshlet chunk of 32): per meshlet, frustum culling of its bounding sphere and normal-cone backface culling. Surviving meshlet ids go into the task payload, followed by `DispatchMesh(n)`.
-3. **Mesh shader** (one workgroup per meshlet, 64 threads): pulls vertices by BDA, transforms them with the instance transform from the fabric mirror, and writes vertices and local triangles. Per-primitive culling (degenerate / backface / small triangle) is optional.
+1. **Instance cull** (GPU compute job over mirrored fabric segments): frustum test of `Bounds` under `Transform`, LOD selection from distance. Visible instances are appended to `visible` as `{ instance id, mesh lod, meshlet range }`, and a meshlet-cull dispatch count is written.
+2. **Meshlet cull** (GPU compute, one thread per visible instance): per meshlet, frustum culling of its bounding sphere and normal-cone backface culling. Surviving `(instance, meshlet)` items are appended to an item buffer, and a mesh-dispatch count is written. No task shader (D14).
+3. **Mesh shader** (`vkCmdDrawMeshTasksIndirectEXT`, one workgroup per item, 64 threads): pulls vertices by BDA, transforms them with the instance transform from the fabric mirror, and writes vertices and local triangles. Per-primitive culling (degenerate / backface / small triangle) is optional.
 4. **Fragment**: depth prepass and main pass. Material by bindless index.
 
 Pipelines are bucketed by material pipeline. A bucket gets its own count-indirect dispatch, and the instance-cull job writes per-bucket counts.
@@ -215,7 +215,7 @@ The no-heap rule (P2) applies to the per-frame path: recording, uploads and subm
 |---|---|---|
 | **R0** | Raw Win32 window, Vulkan device via `ash`, swapchain, Slang → SPIR-V triangle, shader hot reload | Triangle on screen, validation clean, shader edit visible without restart. ✅ **Done** 2026-11-28: 0 validation errors/warnings, reload ≈ 200 ms, failed compile keeps old pipeline (`spikes/r0-vulkan`) |
 | **R1** | Fabric mirror: sparse buffer with block-aligned binding, dirty-column upload, a GPU compute shader reads a `Transform` column by BDA through the generated Slang types | Byte-exact CPU/GPU layout for all 01 §3 scalar types; sparse bind cost measured; decides Q13 ✅ **Done in M8a** 2026-11-29 as a **dense mirror at identical offsets** (no sparse binding, no remap; Q13): every Transform/Renderable field of every instance read back through the generated loaders is bit-exact (`se-render/tests/gpu.rs`) |
-| **R2** | GPU-driven meshlet draw: 1M instances in fabric, compute instance cull, task-shader meshlet cull (frustum + normal cone), mesh-shader output via `vkCmdDrawMeshTasksIndirectCountEXT` | 1M instances at ≥ 60 fps on the dev GPU, CPU render cost O(1), validation clean; meshlet cull rate reported ✅ **Done in M8a** 2026-11-29: 1M instances, 10 % spinning, ~430k drawn: **GPU 1.1 ms, render CPU 0.34 ms** (mirror sync 0.29 ms for 1.5 MiB of changed pages), ~880 fps offscreen; overview with ~980k drawn: GPU 2.3 ms. Validation clean (`cargo run -p se-render --release --example scene_demo`) |
+| **R2** | GPU-driven meshlet draw: 1M instances in fabric, compute instance cull, task-shader meshlet cull (frustum + normal cone), mesh-shader output via `vkCmdDrawMeshTasksIndirectCountEXT` | 1M instances at ≥ 60 fps on the dev GPU, CPU render cost O(1), validation clean; meshlet cull rate reported ✅ **Done in M8a** 2026-11-29 (task-shader meshlet cull; moved to compute in D14): 1M instances, 10 % spinning, ~430k drawn: **GPU 1.1 ms, render CPU 0.34 ms** (mirror sync 0.29 ms for 1.5 MiB of changed pages), ~880 fps offscreen; overview with ~980k drawn: GPU 2.3 ms. Validation clean (`cargo run -p se-render --release --example scene_demo`) |
 | **R3** | Render graph from Slang attributes + RON, barriers derived by the glue solver | Validation (sync validation) clean; plan dump matches hand-written order |
 
 ## 10. Open questions
@@ -246,12 +246,12 @@ A static scene uploads nothing; spinning 100k of 1M instances uploads their rota
 **Frame (§6.2).** One command buffer per frame, recorded in O(1):
 
 1. **Cull** (compute, one thread per instance id): page walk, frustum test of the mesh's bounding sphere, LOD from projected radius, one append per wave (`WavePrefixCountBits`) into the draw list.
-2. **Finalize** (one thread): the draw count → a 2D grid of task workgroups. **Driver finding:** the RX 9070 XT reports ~4·10⁹ task workgroups in X but wraps the X count at 2¹⁶; rows of 65535 are used everywhere (found when far instances vanished).
-3. **Task** (32 draws per workgroup, one thread per draw): per meshlet frustum and normal-cone culling, survivors as `draw << 27 | meshlet` in the payload. One workgroup per instance was 15× slower (26 ms vs 1.7 ms for 400k instances).
-4. **Mesh** (one workgroup per meshlet, one thread per vertex) and a Lambert fragment shader. Reverse-Z with an infinite far plane, D32.
+2. **Finalize** (one thread): the draw count → a 2D grid of meshlet-cull workgroups. **Driver finding:** the RX 9070 XT reports ~4·10⁹ task workgroups in X but wraps the X count at 2¹⁶; rows of 65535 are used for every grid (found when far instances vanished).
+3. **Meshlet cull** (compute, 64 draws per workgroup, one thread per draw): per meshlet frustum and normal-cone culling into a 32-bit keep mask, survivors appended as `(draw, meshlet)` items with one global atomic per workgroup. Items are capped at the device's mesh-dispatch limit (`maxMeshWorkGroupTotalCount`: 4,194,304 on the RTX 4070 Ti). A **finalize** pass turns the item count into the mesh grid.
+4. **Mesh** (one workgroup per item, one thread per vertex) and a Lambert fragment shader. Reverse-Z with an infinite far plane, D32.
 
 **Geometry.** Procedural cube, UV sphere (with LOD chain), plane; greedy meshlets (≤ 64 vertices, ≤ 124 triangles, ≤ 32 meshlets per mesh) with bounding spheres and normal cones in the meshoptimizer convention.
 
-**Diagnostics.** GPU time per frame (timestamps), draw count always; task/mesh counters (meshlets in/out, triangles) with `Renderer::stats` (they cost contended atomics). `Renderer::probe` reads every instance back through the GPU loaders (parity tests). The R0 spike's capture path: `capture_next` / `take_capture`.
+**Diagnostics.** GPU time per frame (timestamps), draw count always; meshlet-cull/mesh counters (meshlets in/out, triangles) with `Renderer::stats` (they cost contended atomics). `Renderer::probe` reads every instance back through the GPU loaders (parity tests). The R0 spike's capture path: `capture_next` / `take_capture`.
 
 **Deferred to M8b:** user `[GpuJob]` codegen, the render graph (R3) and render config in RON, shader and pass hot reload, `gpu: Gpu` components, materials and textures, asset import, async transfer queue and staging ring (uploads are direct writes into BAR memory), occlusion culling. RenderDoc labels.
