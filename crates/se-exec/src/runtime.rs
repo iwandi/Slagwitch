@@ -105,6 +105,10 @@ pub struct FrameStats {
     pub phase_us: [u32; 8],
     /// Phases skipped because their clock did not advance (paused, scale 0) (spec 09 §3).
     pub phases_skipped: u32,
+    /// Clock changes requested by jobs this frame (applied at the next frame start), and those
+    /// ignored (the real clock, unknown clocks, invalid scales) (TQ1).
+    pub clock_requests: u32,
+    pub clock_ignored: u32,
 }
 
 /// Per-worker batch range, padded to a cache line.
@@ -145,6 +149,8 @@ pub struct Runtime {
     ranges: Vec<Range>,
     frame_index: u32,
     clocks: crate::Clocks,
+    /// Clock changes recorded by jobs, applied at the start of the next frame in record order.
+    clock_ops: Vec<WorldCommand>,
     pub warnings: Vec<String>,
 }
 
@@ -175,6 +181,7 @@ impl Runtime {
             ranges,
             frame_index: 0,
             clocks: crate::Clocks::new(&solve_opts.clocks).map_err(|e| vec![e])?,
+            clock_ops: Vec::new(),
             warnings: solved.warnings,
         })
     }
@@ -296,6 +303,16 @@ impl Runtime {
 
     pub fn run_frame(&mut self, dt: f32) -> Result<FrameStats, FabricError> {
         let mut st = FrameStats::default();
+        // clock changes jobs recorded last frame (TQ1), in record order: deterministic
+        for i in 0..self.clock_ops.len() {
+            let ok = |c: u32| c != crate::CLOCK_REAL as u32 && (c as usize) < self.clocks.count();
+            match self.clock_ops[i] {
+                WorldCommand::ClockScale(c, s) if ok(c) && s >= 0.0 && s.is_finite() => self.clocks.set_scale(c as u8, s),
+                WorldCommand::ClockPause(c, p) if ok(c) => self.clocks.set_paused(c as u8, p),
+                _ => st.clock_ignored += 1,
+            }
+        }
+        self.clock_ops.clear();
         // clocks (spec 09 §3): every clock's step from the host's; each phase sees its own
         self.clocks.advance(dt);
         let (clock_dt, clock_time) = self.clocks.table();
@@ -377,12 +394,19 @@ impl Runtime {
                     WorldCommand::Clear(h, comp) => self.commands.lists.push((h, comp, ListOp::Clear)),
                     WorldCommand::RemoveAt(h, comp, k) => self.commands.lists.push((h, comp, ListOp::RemoveAt(k))),
                     WorldCommand::Spawn(p) => self.commands.job_spawns.push(p),
+                    WorldCommand::ClockScale(..) | WorldCommand::ClockPause(..) => {
+                        st.clock_requests += 1;
+                        self.clock_ops.push(c);
+                    }
                 }
             }
             self.exec.advance_tick();
             self.sync_point(&mut st)?;
             // typed command buffers of this phase reach later phases (and the host) after it
-            let g = self.exec.gather_commands(self.plan.phases[pi].levels.iter().flatten().copied(), &self.fabric);
+            let pool = &self.pool;
+            let par = |task: &(dyn Fn(usize) + Sync)| pool.run(task);
+            let jobs = self.plan.phases[pi].levels.iter().flatten().copied();
+            let g = self.exec.gather_commands_par(jobs, &self.fabric, Some((&par, pool.threads())));
             st.records += g.records;
             st.records_overflow += g.overflow;
             if pi < st.phase_us.len() {

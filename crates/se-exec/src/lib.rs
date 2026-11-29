@@ -418,6 +418,12 @@ pub struct CommandStream {
     data: Bytes,
     sorted: Bytes,
     order: Vec<(u32, u32)>,
+    /// Counting-sort delivery (dense targets): per command its target (u32::MAX: stale), and per
+    /// instance id its count, then its next position.
+    record_targets: Vec<u32>,
+    slots: Vec<u32>,
+    /// Per worker's id range: (record offset, key offset).
+    chunks: Vec<[u32; 2]>,
     keys: Vec<u32>,
     first: Vec<u32>,
     count: Vec<u32>,
@@ -459,10 +465,18 @@ impl CommandStream {
         self.count.clear();
         self.stale = 0;
     }
-    /// Rebuilds the per-target delivery order of a keyed stream. No allocation once warm.
-    fn deliver(&mut self, f: &Fabric) {
+    /// Rebuilds the per-target delivery order of a keyed stream: stable by record order within a
+    /// target. Many commands over a dense id range are counting-sorted (linear, TQ4: 100k track
+    /// contributions); few over a large range are sorted. No allocation once warm.
+    fn deliver(&mut self, f: &Fabric, par: Option<(Par, usize)>) {
         let Some(key) = self.layout.key else { return };
         let s = self.layout.stride;
+        let n = self.data.len / s;
+        let range = (f.id_page_end() as usize) << PAGE_BITS;
+        if range <= 8 * n + 4096 {
+            self.deliver_counting(f, key, n, range, par);
+            return;
+        }
         self.order.clear();
         self.stale = 0;
         let bytes = self.data.as_slice();
@@ -491,6 +505,119 @@ impl CommandStream {
             }
             *self.count.last_mut().unwrap() += 1;
         }
+    }
+
+    /// `deliver` by counting sort over instance ids `0..range`: the same order as the sort. The
+    /// liveness checks and counts run on the workers (`par`: the pool and its size, TQ4); the
+    /// prefix and the stable scatter stay in record order.
+    fn deliver_counting(&mut self, f: &Fabric, key: usize, n: usize, range: usize, par: Option<(Par, usize)>) {
+        let s = self.layout.stride;
+        self.record_targets.clear();
+        self.record_targets.resize(n, u32::MAX);
+        self.slots.clear();
+        self.slots.resize(range, 0);
+        let stale = AtomicU32::new(0);
+        {
+            let (bytes, targets, slots) =
+                (self.data.words.as_ptr() as usize, self.record_targets.as_mut_ptr() as usize, self.slots.as_ptr() as usize);
+            let fr = SyncRef(f);
+            let chunk = |w: usize, t: usize| {
+                let f = fr.get();
+                let mut lost = 0;
+                for i in w * n / t..(w + 1) * n / t {
+                    let h = se_fabric::Handle(unsafe { ((bytes as *const u8).add(i * s + key) as *const u64).read_unaligned() });
+                    if f.is_alive(h) && (h.id() as usize) < range {
+                        // counts only: their order does not matter
+                        unsafe { (*(slots as *const AtomicU32).add(h.id() as usize)).fetch_add(1, Ordering::Relaxed) };
+                        unsafe { *(targets as *mut u32).add(i) = h.id() };
+                    } else {
+                        lost += 1;
+                    }
+                }
+                stale.fetch_add(lost, Ordering::Relaxed);
+            };
+            run(par, n, &|w: usize, t: usize| chunk(w, t));
+        }
+        self.stale = stale.into_inner();
+        // per id-range chunk: records and targets, then each chunk's ids in order (keys, first,
+        // count, and every target's next record slot) from the chunk's offsets
+        // (a cheap pass over the id range: on one thread, waking the workers costs more)
+        let t = 1;
+        self.chunks.clear();
+        self.chunks.resize(t, [0, 0]);
+        {
+            let (slots, chunks) = (self.slots.as_ptr() as usize, self.chunks.as_mut_ptr() as usize);
+            run(None, n, &|w: usize, t: usize| {
+                let (mut recs, mut ids) = (0u32, 0u32);
+                for id in w * range / t..(w + 1) * range / t {
+                    let c = unsafe { *(slots as *const u32).add(id) };
+                    recs += c;
+                    ids += (c > 0) as u32;
+                }
+                unsafe { *(chunks as *mut [u32; 2]).add(w) = [recs, ids] };
+            });
+        }
+        let (mut at, mut nk) = (0u32, 0u32);
+        for c in &mut self.chunks {
+            let [r, k] = *c;
+            *c = [at, nk];
+            at += r;
+            nk += k;
+        }
+        self.keys.resize(nk as usize, 0);
+        self.first.resize(nk as usize, 0);
+        self.count.resize(nk as usize, 0);
+        self.sorted.set_len(at as usize * s);
+        {
+            let (slots, chunks) = (self.slots.as_mut_ptr() as usize, self.chunks.as_ptr() as usize);
+            let (keys, first, count) =
+                (self.keys.as_mut_ptr() as usize, self.first.as_mut_ptr() as usize, self.count.as_mut_ptr() as usize);
+            run(None, n, &|w: usize, t: usize| {
+                let [mut at, mut k] = unsafe { *(chunks as *const [u32; 2]).add(w) };
+                for id in w * range / t..(w + 1) * range / t {
+                    let slot = unsafe { &mut *(slots as *mut u32).add(id) };
+                    let c = *slot;
+                    if c > 0 {
+                        unsafe {
+                            *(keys as *mut u32).add(k as usize) = id as u32;
+                            *(first as *mut u32).add(k as usize) = at;
+                            *(count as *mut u32).add(k as usize) = c;
+                        }
+                        *slot = at;
+                        at += c;
+                        k += 1;
+                    }
+                }
+            });
+            // stable scatter: every worker walks the records in order and copies its own targets
+            let (src, dst, targets) =
+                (self.data.words.as_ptr() as usize, self.sorted.words.as_mut_ptr() as usize, self.record_targets.as_ptr() as usize);
+            run(par, n, &|w: usize, t: usize| {
+                let (lo, hi) = ((w * range / t) as u32, ((w + 1) * range / t) as u32);
+                for i in 0..n {
+                    let id = unsafe { *(targets as *const u32).add(i) };
+                    if id >= lo && id < hi {
+                        let slot = unsafe { &mut *(slots as *mut u32).add(id as usize) };
+                        let p = *slot as usize;
+                        *slot += 1;
+                        unsafe { std::ptr::copy_nonoverlapping((src as *const u8).add(i * s), (dst as *mut u8).add(p * s), s) };
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Runs `f(worker, workers)` on the pool's workers for `n` items worth sharing (4096 and more),
+/// else `f(0, 1)` on the calling thread.
+fn run(par: Option<(Par, usize)>, n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    match par {
+        Some((p, t)) if t > 1 && n >= 4096 => p(&|w: usize| {
+            if w < t {
+                f(w, t)
+            }
+        }),
+        _ => f(0, 1),
     }
 }
 
@@ -1010,7 +1137,7 @@ impl DomainIndex {
 }
 
 /// One structural command recorded by a job (M4d). `payload` indexes `Executor::payload`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WorldCommand {
     Despawn(se_fabric::Handle),
     Remove(se_fabric::Handle, u32),
@@ -1023,6 +1150,9 @@ pub enum WorldCommand {
     /// Spawn one instance of a pattern (P1). Spawns are numbered in gather order; later commands
     /// name the k-th spawn through `provisional(k)` handles.
     Spawn(u16),
+    /// Set a clock's scale or pause it, from the next frame on (spec 09 §3, TQ1).
+    ClockScale(u32, f32),
+    ClockPause(u32, bool),
 }
 
 /// Id of provisional handles (`WorldCommands.spawn`, fabric.slang `FAB_PROVISIONAL_ID`).
@@ -1066,6 +1196,10 @@ struct ExecJob {
     coloring: Option<Coloring>,
     /// `Executor::asset_version` the asset bindings were written for (A0).
     asset_version: u64,
+    /// Queue jobs: the command targets the item lists were built for, and each item's index into
+    /// them. Unchanged targets keep the lists; only the items' first/count are refreshed (TQ4).
+    queue_keys: Vec<u32>,
+    queue_kidx: Vec<u32>,
 }
 
 /// Colors per `[Colored]` job, the last one being the overflow color (run sequentially).
@@ -1384,6 +1518,10 @@ pub struct Executor {
     indexes: Vec<DomainIndex>,
     /// Graph colorings of `[Colored]` jobs, shared between jobs (spec 08 §4.2).
     colors: Vec<Colors>,
+    /// Gather scratch: segment copies (stream, source address, bytes, offset) and stream lengths.
+    copies: Vec<(usize, usize, usize, usize)>,
+    grown: Vec<usize>,
+    bases: Vec<usize>,
     /// One store per asset type of the schema (A0), and a counter bumped by every upload.
     assets: Vec<AssetStore>,
     asset_version: u64,
@@ -1443,6 +1581,8 @@ impl Executor {
                 scratch: Scratch::default(),
                 built_epoch: None,
                 asset_version: 0,
+                queue_keys: Vec::new(),
+                queue_kidx: Vec::new(),
             });
         }
         // change tracking only for watched columns: writers of anything else pay nothing
@@ -1487,6 +1627,10 @@ impl Executor {
                         data: Bytes::default(),
                         sorted: Bytes::default(),
                         order: Vec::new(),
+                        record_targets: Vec::new(),
+                        slots: Vec::new(),
+                        chunks: Vec::new(),
+
                         keys: Vec::new(),
                         first: Vec::new(),
                         count: Vec::new(),
@@ -1550,6 +1694,9 @@ impl Executor {
             payload: Vec::new(),
             indexes,
             colors,
+            copies: Vec::new(),
+            grown: Vec::new(),
+            bases: Vec::new(),
             assets,
             asset_version: 1,
             channels: module.channels.clone(),
@@ -1896,6 +2043,8 @@ impl Executor {
                         2 => out.push(WorldCommand::Remove(h, seg[i + 1])),
                         5 => out.push(WorldCommand::Clear(h, seg[i + 1])),
                         6 => out.push(WorldCommand::RemoveAt(h, seg[i + 1], seg[i + 4])),
+                        8 => out.push(WorldCommand::ClockScale(seg[i + 1], f32::from_bits(seg[i + 4]))),
+                        9 => out.push(WorldCommand::ClockPause(seg[i + 1], seg[i + 4] != 0)),
                         op => {
                             let p = (n > 0).then(|| {
                                 let at = self.payload.len() as u32;
@@ -1945,21 +2094,32 @@ impl Executor {
     /// streams and rebuilds the per-target delivery of every keyed stream that grew. Called at a
     /// sync point, after structural commands, so stale targets are already dead.
     pub fn gather_commands(&mut self, jobs: impl Iterator<Item = JobId>, f: &Fabric) -> GatherStats {
+        self.gather_commands_par(jobs, f, None)
+    }
+
+    /// `gather_commands` with delivery work on the pool (`par`: run on every worker, and the
+    /// worker count). The result is the same.
+    pub fn gather_commands_par(&mut self, jobs: impl Iterator<Item = JobId>, f: &Fabric, par: Option<(Par, usize)>) -> GatherStats {
         let mut st = GatherStats::default();
         let mut grew = 0u64; // bit per stream (index)
+        // where every batch segment goes: (stream, source, bytes, offset in the stream), in
+        // gather order; then the copies run on the workers (TQ4)
+        self.copies.clear();
+        self.grown.clear();
+        self.grown.extend(self.streams.iter().map(|s| s.data.len));
         for id in jobs {
             let ej = &mut self.jobs[id.0];
             for eb in &mut ej.buffers {
                 let si = self.streams.iter().position(|s| s.command == eb.command).unwrap();
-                let s = &mut self.streams[si];
                 for b in 0..eb.counts.len() {
                     let n = eb.counts[b];
                     let k = n.min(eb.cap[b]);
                     st.overflow += n - k;
                     st.records += k;
                     if k > 0 {
-                        let at = eb.base[b] as usize * eb.stride;
-                        s.data.extend(&eb.data.as_slice()[at..at + k as usize * eb.stride]);
+                        let (at, len) = (eb.base[b] as usize * eb.stride, k as usize * eb.stride);
+                        self.copies.push((si, eb.data.words.as_ptr() as usize + at, len, self.grown[si]));
+                        self.grown[si] += len;
                         grew |= 1 << si.min(63);
                     }
                     eb.counts[b] = 0;
@@ -1967,8 +2127,23 @@ impl Executor {
             }
         }
         for (si, s) in self.streams.iter_mut().enumerate() {
+            s.data.set_len(self.grown[si]);
+        }
+        {
+            self.bases.clear();
+            self.bases.extend(self.streams.iter_mut().map(|s| s.data.words.as_mut_ptr() as usize));
+            let (copies, bases) = (SyncRef(&self.copies), SyncRef(&self.bases));
+            let bytes = self.copies.iter().map(|c| c.2).sum::<usize>();
+            run(par, bytes / 1024, &|w: usize, t: usize| {
+                let c = copies.get();
+                for &(si, src, len, off) in &c[w * c.len() / t..(w + 1) * c.len() / t] {
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (bases.get()[si] as *mut u8).add(off), len) };
+                }
+            });
+        }
+        for (si, s) in self.streams.iter_mut().enumerate() {
             if grew & (1 << si.min(63)) != 0 {
-                s.deliver(f);
+                s.deliver(f, par);
             }
         }
         st
@@ -2021,6 +2196,32 @@ impl Executor {
         if ej.built_epoch == Some(epoch) && ej.job.queue.is_none() && ej.watch.is_empty() && !recolored {
             return;
         }
+        // queue jobs whose targets are this frame's again (long-running tracks): same items, same
+        // batches; only where each item's commands start and how many there are moved
+        if let Some(ib) = &ej.job.queue
+            && ej.built_epoch == Some(epoch)
+            && ej.watch.is_empty()
+            && ej.coloring.is_none()
+        {
+            let st = self.streams.iter().find(|s| s.command == ib.command).unwrap();
+            if ej.queue_keys == st.keys {
+                let ncomp = ej.job.column_comps.len();
+                let (s, kidx) = (&mut ej.scratch, &ej.queue_kidx);
+                let mut g = 0usize;
+                for seg in &s.isegments {
+                    let n = seg.n as usize;
+                    let (fo, co) = (seg.xs_start + (ncomp + 1) * n, seg.xs_start + (ncomp + 2) * n);
+                    for i in 0..n {
+                        let k = kidx[g] as usize;
+                        s.xs[fo + i] = st.first[k];
+                        s.xs[co + i] = st.count[k];
+                        g += 1;
+                    }
+                }
+                return;
+            }
+        }
+        ej.queue_kidx.clear();
         let mut iseg_ends = ej.coloring.as_mut().map(|c| std::mem::take(&mut c.iseg_ends)).unwrap_or_default();
         iseg_ends.clear();
         let passes = ej.coloring.as_ref().map_or(1, |c| self.colors[c.shared].colors.len());
@@ -2222,6 +2423,7 @@ impl Executor {
                                 debug_assert_eq!(st.keys[kcur], id);
                                 s.tmp[ncomp + 1].push(st.first[kcur]);
                                 s.tmp[ncomp + 2].push(st.count[kcur]);
+                                ej.queue_kidx.push(kcur as u32);
                             }
                         }
                     }
@@ -2293,6 +2495,10 @@ impl Executor {
             c.version = sh.version;
             c.batch_starts = starts;
             c.iseg_ends = iseg_ends;
+        }
+        if let Some(st) = queue {
+            ej.queue_keys.clear();
+            ej.queue_keys.extend_from_slice(&st.keys);
         }
         // record segments: per batch, slots (or items) x [PerSlot]
         for eb in &mut ej.buffers {

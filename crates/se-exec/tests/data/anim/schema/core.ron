@@ -6,8 +6,8 @@ Schema(
             (name: "knocks", ty: U32),
             (name: "last", ty: U32),
         ]),
-        "Light": (fields: [ (name: "color", ty: F32x4) ]),
-        "Widget": (fields: [ (name: "pos", ty: F32x2) ]),
+        "Light": (fields: [ (name: "color", ty: F32x4), (name: "intensity", ty: F32) ]),
+        "Widget": (fields: [ (name: "pos", ty: F32x2), (name: "request", ty: U32) ]), // request: clip + 1 to crossfade to
         "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
         // a mock kinematic body: the physics phase moves it by its velocity
         "Body": (fields: [ (name: "vel", ty: F32x3) ]),
@@ -27,6 +27,7 @@ Schema(
     animation: {
         "Door.open": (interp: Linear, events: true),
         "Light.color": (interp: Linear),
+        "Light.intensity": (interp: Cubic),
         "Widget.pos": (interp: Linear),
         "Transform.pos": (interp: Linear),
         "Spinner.rot": (interp: Rotation),

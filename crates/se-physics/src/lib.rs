@@ -9,7 +9,7 @@ mod hull;
 mod joint;
 mod ragdoll;
 mod vehicle;
-pub use hull::{Hull, MAX_HULL_POINTS};
+pub use hull::{Hull, MAX_HULL_POINTS, sync_hulls};
 pub use joint::{
     JOINT_CONE, JOINT_LIMIT, JOINT_MOTOR, JOINT_SPRING, JOINT_STEER, JOINT_STEER_LIMIT, JOINT_TWIST, JointDef, JointKind, spawn_joints,
 };
@@ -37,7 +37,7 @@ pub fn configure(ex: &mut se_exec::Executor, gravity: [f32; 3], max_radius: f32,
     ex.set_uniform(j, "max_radius", max_radius).map_err(e)?;
     let j = ex.job_id("finalize").map_err(e)?;
     ex.set_uniform(j, "max_static_radius", max_static_radius).map_err(e)?;
-    Ok(())
+    sync_hulls(ex)
 }
 
 /// Collider shapes (`Collider.shape`).
@@ -120,11 +120,23 @@ pub struct BodyDef {
     pub velocity: [f32; 3],
     /// Collision group: bodies of one non-zero group never collide.
     pub group: u32,
+    /// A kinematic body (spec 09 §5): moved by its velocity only; the instance needs `Kinematic`.
+    pub kinematic: bool,
 }
 
 impl BodyDef {
     pub fn new(pos: [f32; 3], shape: Shape) -> BodyDef {
-        BodyDef { pos, rot: [0.0, 0.0, 0.0, 1.0], shape, density: 1000.0, friction: 0.6, restitution: 0.0, velocity: [0.0; 3], group: 0 }
+        BodyDef {
+            pos,
+            rot: [0.0, 0.0, 0.0, 1.0],
+            shape,
+            density: 1000.0,
+            friction: 0.6,
+            restitution: 0.0,
+            velocity: [0.0; 3],
+            group: 0,
+            kinematic: false,
+        }
     }
 }
 
@@ -159,7 +171,8 @@ pub struct Fields {
     friction: FieldRef,
     restitution: FieldRef,
     group: FieldRef,
-    hull: Option<(u32, FieldRef, FieldRef, [FieldRef; 8])>,
+    hull: Option<(u32, FieldRef, FieldRef, FieldRef)>,
+    kinematic: Option<u32>,
     inv_mass: Option<FieldRef>,
     inv_inertia: Option<FieldRef>,
     inv_inertia_world: Option<FieldRef>,
@@ -179,15 +192,13 @@ impl Fields {
             friction: r("Collider.friction"),
             restitution: r("Collider.restitution"),
             group: r("Collider.group"),
-            hull: f
-                .schema()
-                .find_component("Hull")
-                .map(|c| (c, r("Hull.count"), r("Hull.inner"), std::array::from_fn(|k| r(&format!("Hull.p{k}"))))),
+            hull: f.schema().find_component("Hull").map(|c| (c, r("Hull.count"), r("Hull.inner"), r("Hull.points"))),
             inv_mass: f.field("Mass.inv_mass"),
             inv_inertia: f.field("Mass.inv_inertia"),
             inv_inertia_world: f.field("Mass.inv_inertia_world"),
             body: f.field("Body.state"),
             mass: f.schema().find_component("Mass"),
+            kinematic: f.schema().find_component("Kinematic"),
         }
     }
 
@@ -206,18 +217,25 @@ impl Fields {
             if !f.has(id, c) {
                 f.add_component(f.handle(id), c).expect("Hull must be an optional component of the body's pattern");
             }
-            // four points per 4x4 block, one per row (xyz_)
-            let mut blocks = [[0.0f32; 16]; MAX_HULL_POINTS / 4];
-            for (k, p) in h.points.iter().enumerate() {
-                blocks[k / 4][(k % 4) * 4..(k % 4) * 4 + 3].copy_from_slice(p);
-            }
+            // the points are the hull's shared asset blob (`sync_hulls` uploads it)
             f.write(id, count, h.points.len() as u32);
             f.write(id, inner, h.inner);
-            for (field, block) in points.iter().zip(blocks) {
-                f.write(id, *field, block);
-            }
+            f.write(id, points, h.id);
         }
-        if self.mass.is_some_and(|m| f.has(id, m)) && d.density > 0.0 {
+        if d.kinematic {
+            // zero inverse mass and inertia: moved by its velocity, never pushed (spec 09 §5)
+            assert!(self.mass.is_some_and(|m| f.has(id, m)), "kinematic bodies need Body and Mass");
+            let k = self.kinematic.expect("kinematic bodies need the physics module's Kinematic tag");
+            if !f.has(id, k) {
+                f.add_component(f.handle(id), k).expect("Kinematic must be a component of the body's pattern");
+            }
+            f.write(id, self.inv_mass.unwrap(), 0.0f32);
+            f.write(id, self.inv_inertia.unwrap(), [0.0f32; 3]);
+            f.write(id, self.inv_inertia_world.unwrap(), [0.0f32; 9]);
+            let v = d.velocity;
+            let state: [f32; 16] = [v[0], v[1], v[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            f.write(id, self.body.unwrap(), state);
+        } else if self.mass.is_some_and(|m| f.has(id, m)) && d.density > 0.0 {
             let (m, i) = d.shape.mass_properties(d.density);
             let ii = i.map(|x| 1.0 / x);
             f.write(id, self.inv_mass.unwrap(), 1.0 / m);

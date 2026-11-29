@@ -1,0 +1,25 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "dynamic": (
+        components: ["Transform", "Renderable", "Body", "Mass", "Collider", "Contacts", "JointEdges", "Rest"],
+        optional: ["Sleeping", "Hull"],
+        default: Spatial(domain: "physics", group: ["Transform", "Collider"]),
+        storage: { "Contacts": LookupN(), "JointEdges": LookupN(), "Sleeping": Linear1(), "Hull": Lookup1() },
+    ),
+    "static": (
+        components: ["Transform", "Renderable", "Collider", "Contacts", "JointEdges"],
+        optional: ["Hull"],
+        default: Spatial(domain: "static", group: ["Transform", "Collider"]),
+        storage: { "Contacts": LookupN(), "JointEdges": LookupN(), "Hull": Lookup1() },
+    ),
+    // tracks animating positions (they can reach every instance with a Transform)
+    "track": (components: ["Track_Transform_pos"]),
+    // kinematic bodies moved by their animators
+    "platform": (
+        components: ["Transform", "Renderable", "Body", "Mass", "Collider", "Contacts", "JointEdges", "Rest", "Kinematic",
+                     "Animator_Transform_pos", "Animator_Transform_rot"],
+        optional: ["Sleeping", "Hull"],
+        default: Spatial(domain: "physics", group: ["Transform", "Collider"]),
+        storage: { "Contacts": LookupN(), "JointEdges": LookupN(), "Sleeping": Linear1(), "Hull": Lookup1() },
+    ),
+})

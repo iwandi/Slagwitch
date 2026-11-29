@@ -191,6 +191,8 @@ pub enum Interp {
     Rotation,
     /// The key at or before the time: any type.
     Step,
+    /// Like Linear, on a Catmull-Rom curve through the keys (smooth at every key).
+    Cubic,
 }
 
 #[derive(Deserialize, Debug, Clone)]

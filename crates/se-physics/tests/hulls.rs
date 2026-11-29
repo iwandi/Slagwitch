@@ -175,3 +175,49 @@ fn rays_sweeps_and_fast_hulls_hit_hulls() {
     }
     assert!(max_x < 19.95, "the fast rock passed the hull wall: {max_x}");
 }
+
+/// A0: hull points are a shared asset blob, so hulls are no longer limited to 32 points: three
+/// 64-vertex balls (one blob) rest on the ground; one falling on another does not sink into it.
+#[test]
+fn hulls_beyond_32_points_share_one_blob() {
+    let m = module("hull_64");
+    let mut f = fabric();
+    ground(&mut f, 30.0);
+    // 64 points on a sphere of radius 0.5: every one is a hull vertex
+    let pts: Vec<[f32; 3]> = (0..64)
+        .map(|i| {
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / 64.0;
+            let (r, a) = ((1.0 - z * z).sqrt(), i as f32 * 2.39996);
+            [0.5 * r * a.cos(), 0.5 * z, 0.5 * r * a.sin()]
+        })
+        .collect();
+    let ball = Arc::new(Hull::new(&pts).unwrap());
+    assert_eq!(ball.points.len(), 64);
+    let ids = spawn(
+        &mut f,
+        "dynamic",
+        &[hull_body(&ball, [0.0, 0.6, 0.0]), hull_body(&ball, [3.0, 0.8, 0.0]), hull_body(&ball, [3.0, 2.0, 0.0])],
+    );
+    let field = f.field("Hull.points").unwrap();
+    let blob: u32 = f.read(ids[0], field).unwrap();
+    assert!(ids.iter().all(|&id| f.read::<u32>(id, field).unwrap() == blob), "bodies of one shape share its blob");
+    let mut rt = runtime(&m, f, 4);
+    let ex = rt.executor();
+    let store = ex.assets(ex.asset_type("HullPoint").unwrap()).unwrap();
+    assert_eq!(store.get(blob).unwrap().len(), 64 * 12, "the blob holds all 64 points");
+    let mut closest = f32::MAX;
+    for _ in 0..240 {
+        rt.run_frame(DT).unwrap();
+        let (a, b) = (pos(rt.fabric(), ids[1]), pos(rt.fabric(), ids[2]));
+        closest = closest.min(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt());
+    }
+    let f = rt.fabric();
+    for &id in &ids {
+        let low = vertex_heights(f, id, &ball).into_iter().fold(f32::MAX, f32::min);
+        assert!(vel(f, id).iter().map(|x| x * x).sum::<f32>() < 1e-3, "at rest");
+        assert!(low > -0.005, "rests on its lowest vertices, not sunk: {low}");
+    }
+    // the third ball lands on the second and rolls off it: never inside it (two radii apart, less
+    // the facets' depth below the sphere)
+    assert!(closest > 0.95, "the balls overlapped: {closest}");
+}

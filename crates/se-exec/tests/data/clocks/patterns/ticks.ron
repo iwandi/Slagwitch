@@ -1,4 +1,5 @@
 #![enable(implicit_some, unwrap_newtypes)]
 Patterns({
     "ticker": (components: ["Ticks"]),
+    "director": (components: ["Director"]),
 })

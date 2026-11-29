@@ -7,8 +7,9 @@ import physics_lib;
 [Phase("probe")]
 [After("probe")]
 void walk([Field("Transform.pos")] inout float3 pos, [Component("Character")] inout Character c, [InstanceId] uint id, Region_physics bodies,
-          Region_static statics, Lookup<Hull> hulls, Frame frame, float max_radius, float max_static_radius)
+          Region_static statics, Lookup<Hull> hull_refs, Asset<HullPoint> hull_points, Frame frame, float max_radius, float max_static_radius)
 {
+    Hulls hulls = Hulls(hull_refs, hull_points);
     c.vertical -= 10.0 * frame.dt;
     float3 delta = float3(c.velocity.x, c.vertical, c.velocity.z) * frame.dt;
     Mover mv;

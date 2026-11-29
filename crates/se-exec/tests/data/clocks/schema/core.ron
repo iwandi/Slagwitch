@@ -11,5 +11,7 @@ Schema(
             (name: "clock", ty: U32),
             (name: "local", ty: F32),
         ]),
+        // TQ1: game code changing clocks (armed: record once)
+        "Director": (fields: [ (name: "armed", ty: U32), (name: "scale", ty: F32), (name: "pause_game", ty: U32) ]),
     },
 )
