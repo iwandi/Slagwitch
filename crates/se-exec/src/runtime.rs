@@ -237,6 +237,48 @@ impl Runtime {
         &mut self.commands
     }
 
+    // ---- asset blobs (A0), stored in the fabric (spec 09 §4.4) ---------------------------------
+    /// The schema id of asset type `name`.
+    pub fn asset_type(&self, name: &str) -> Option<u32> {
+        let s = self.fabric.schema();
+        s.find_component(name).filter(|&c| s.is_asset(c))
+    }
+
+    /// Uploads a blob of asset type `asset` (whole elements, C layout) into the fabric; jobs read
+    /// it through `Asset<T>` from the next frame on, the GPU mirror after its next sync.
+    pub fn add_asset(&mut self, asset: u32, bytes: &[u8]) -> Result<u32, crate::ExecError> {
+        self.fabric_mut().add_asset(asset, bytes).map_err(|e| crate::ExecError::Asset(format!("{e:?}")))
+    }
+
+    /// Replaces blob `id` of asset type `asset`.
+    pub fn set_asset(&mut self, asset: u32, id: u32, bytes: &[u8]) -> Result<(), crate::ExecError> {
+        self.fabric_mut().set_asset(asset, id, bytes).map_err(|e| crate::ExecError::Asset(format!("{e:?}")))
+    }
+
+    /// Uploads `elems` as a blob of asset type `name`; `T` must have its C layout.
+    pub fn add_asset_of<T: Copy>(&mut self, name: &str, elems: &[T]) -> Result<u32, crate::ExecError> {
+        let a = self.asset_type(name).ok_or_else(|| crate::ExecError::Asset(format!("no asset type {name}")))?;
+        let stride = self.fabric.asset_stride(a);
+        if size_of::<T>() != stride {
+            return Err(crate::ExecError::Asset(format!("{name}: elements are {stride} bytes, not {}", size_of::<T>())));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(elems.as_ptr() as *const u8, size_of_val(elems)) };
+        self.add_asset(a, bytes)
+    }
+
+    /// Uploads a clip of animation channel `path`: keys `(time, value)` sorted by time; `T` has the
+    /// field's size. The clip id goes into `Animator_<C>_<f>.clip` / `Track_<C>_<f>.clip`.
+    pub fn add_clip<T: Copy>(&mut self, path: &str, keys: &[(f32, T)]) -> Result<u32, crate::ExecError> {
+        let keys: Vec<(f32, T, u32)> = keys.iter().map(|&(t, v)| (t, v, 0)).collect();
+        self.add_clip_events(path, &keys)
+    }
+
+    /// Like `add_clip`, with an event id per key (0: none).
+    pub fn add_clip_events<T: Copy>(&mut self, path: &str, keys: &[(f32, T, u32)]) -> Result<u32, crate::ExecError> {
+        let (asset, bytes) = self.exec.clip_bytes(path, keys)?;
+        self.add_asset(asset, &bytes)
+    }
+
     /// Runs one frame: every phase's levels in parallel, a sync point after each phase.
     /// Hot swap (M5a): replaces the executor (and, for a config reload, the fabric) after
     /// solving the new plan. Transactional: if the plan does not solve, nothing changes. The new
@@ -265,7 +307,6 @@ impl Runtime {
     pub fn commit_swap(&mut self, p: PreparedSwap, schema_changed: bool) {
         let mut exec = p.exec;
         exec.adopt_uniforms(&self.exec);
-        exec.adopt_assets(&self.exec);
         if schema_changed {
             self.commands = Commands::default();
         }

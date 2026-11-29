@@ -60,7 +60,7 @@ pub fn arguments(job: &JobDecl, s: Strategy) -> Vec<(String, String)> {
     }
     let lookups = job.lookups();
     let rw = job.rw_lookups();
-    if !lookups.is_empty() || !rw.is_empty() || job.uses_handle() {
+    if !lookups.is_empty() || !rw.is_empty() || job.uses_handle() || !job.assets().is_empty() {
         a.push(("StructuredBuffer<uint>".into(), "fw".into()));
         a.push(("uint".into(), "fshift".into()));
         a.push(("uint".into(), "fgen".into()));
@@ -107,11 +107,9 @@ pub fn arguments(job: &JobDecl, s: Strategy) -> Vec<(String, String)> {
         a.push(("StructuredBuffer<uint>".into(), format!("qf_{name}")));
         a.push(("StructuredBuffer<uint>".into(), format!("qc_{name}")));
     }
-    // Asset<T> (A0): elements, per-blob (first, count) and the blob count
-    for (name, ty) in job.assets() {
-        a.push((format!("StructuredBuffer<{ty}>"), format!("ad_{name}")));
-        a.push(("StructuredBuffer<uint2>".into(), format!("ax_{name}")));
-        a.push(("uint".into(), format!("an_{name}")));
+    // Asset<T> (A0): the asset type's index block (read through the arena words `fw`)
+    for (name, _) in job.assets() {
+        a.push(("uint".into(), format!("ax_{name}")));
     }
     for p in &job.params {
         if let ParamKind::Uniform { ty } = &p.kind {
@@ -162,7 +160,7 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
         writeln!(out, "    CommandBuffer<{command}> a_{name} = CommandBuffer<{command}>(b_{name}, bn_{name}, bc_{name});").unwrap();
     }
     for (name, ty) in job.assets() {
-        writeln!(out, "    Asset<{ty}> a_{name} = Asset<{ty}>(ad_{name}, ax_{name}, an_{name});").unwrap();
+        writeln!(out, "    Asset<{ty}> a_{name} = Asset<{ty}>(fw, fshift, ax_{name});").unwrap();
     }
     writeln!(out, "    for (uint i = 0; i < count; ++i)\n    {{").unwrap();
     match s {

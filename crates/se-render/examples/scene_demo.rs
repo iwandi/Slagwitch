@@ -1,5 +1,5 @@
 //! M8a demo (spec 07 R2): N instances (default 1M) in the fabric, a fraction of them spinning
-//! (a CPU job: only their pages are uploaded), GPU instance cull + task/mesh-shader meshlet draw.
+//! (a CPU job: only their pages are uploaded), GPU instance cull + compute meshlet cull + mesh-shader draw.
 //!
 //!   cargo run -p se-render --release --example scene_demo
 //!   cargo run -p se-render --release --example scene_demo -- --frames 600 --capture scene.png
@@ -109,7 +109,9 @@ fn main() {
     };
     let meshes = [Mesh::cube(), Mesh::sphere_lods(24, 16, 3)];
     let cfg = RenderConfig { validation, out_dir: out, vsync };
-    let mut r = Renderer::new(target, rt.fabric(), &meshes, &cfg).unwrap_or_else(|e| panic!("{e}"));
+    // the mesh table: Mesh assets 0.. in the fabric (spec 07 §7)
+    se_render::store_meshes(rt.fabric_mut(), &meshes, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let mut r = Renderer::new(target, rt.fabric(), &cfg).unwrap_or_else(|e| panic!("{e}"));
     r.stats = stats;
 
     let start = Instant::now();

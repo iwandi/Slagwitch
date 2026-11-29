@@ -4,14 +4,25 @@
 
 pub const MAX_VERTICES: usize = 64;
 pub const MAX_TRIANGLES: usize = 124;
-/// A draw's meshlets are one 32-bit keep mask in the meshlet cull (render.slang `meshletCullMain`).
-pub const MAX_MESHLETS: usize = 32;
+/// Meshlets per group: the meshlet cull culls one group per draw (one bit per meshlet), so a
+/// mesh of any size is drawn as one draw per visible group.
+pub const GROUP_MESHLETS: usize = 32;
 
+/// Vertex as stored in the fabric (`MeshVertex` asset, C layout, 48 bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    /// xyz, w = bitangent sign (0 when the mesh has no tangents).
+    pub tangent: [f32; 4],
+}
+
+impl Vertex {
+    pub fn new(pos: [f32; 3], normal: [f32; 3]) -> Vertex {
+        Vertex { pos, normal, ..Default::default() }
+    }
 }
 
 /// Indexed triangle mesh, counter-clockwise front faces (right-handed, seen from outside).
@@ -35,13 +46,23 @@ pub struct Meshlet {
     pub triangle_count: u32,
 }
 
-/// A mesh's meshlets: local vertex lists (indices into the mesh's vertices) and packed local
-/// triangles (one u32 per triangle, 3 × u8).
+/// A group of up to `GROUP_MESHLETS` consecutive meshlets (`MeshGroup` asset, 24 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Group {
+    pub sphere: [f32; 4],
+    pub first: u32,
+    pub count: u32,
+}
+
+/// A mesh's meshlets: local vertex lists (indices into the mesh's vertices), packed local
+/// triangles (one u32 per triangle, 3 × u8) and the groups that draw them.
 #[derive(Clone, Debug, Default)]
 pub struct Meshlets {
     pub meshlets: Vec<Meshlet>,
     pub vertices: Vec<u32>,
     pub triangles: Vec<u32>,
+    pub groups: Vec<Group>,
     pub sphere: [f32; 4],
 }
 
@@ -94,7 +115,7 @@ impl Mesh {
                     0.5 * (n[1] + u * right[1] + v * up[1]),
                     0.5 * (n[2] + u * right[2] + v * up[2]),
                 ];
-                m.vertices.push(Vertex { pos: p, normal: n });
+                m.vertices.push(Vertex::new(p, n));
             }
             m.indices.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
         }
@@ -114,7 +135,7 @@ impl Mesh {
             let normal = n.map(|x| x / l);
             let base = m.vertices.len() as u32;
             for pos in [a, b, c] {
-                m.vertices.push(Vertex { pos, normal });
+                m.vertices.push(Vertex::new(pos, normal));
             }
             m.indices.extend([base, base + 1, base + 2]);
         }
@@ -129,7 +150,7 @@ impl Mesh {
             for s in 0..=segments {
                 let ph = 2.0 * std::f32::consts::PI * s as f32 / segments as f32;
                 let n = [th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin()];
-                m.vertices.push(Vertex { pos: n, normal: n });
+                m.vertices.push(Vertex::new(n, n));
             }
         }
         let w = segments + 1;
@@ -160,7 +181,7 @@ impl Mesh {
             for s in 0..=segments {
                 let ph = 2.0 * std::f32::consts::PI * s as f32 / segments as f32;
                 let n = [th.sin() * ph.cos(), th.cos(), th.sin() * ph.sin()];
-                m.vertices.push(Vertex { pos: [radius * n[0], radius * n[1] + dy, radius * n[2]], normal: n });
+                m.vertices.push(Vertex::new([radius * n[0], radius * n[1] + dy, radius * n[2]], n));
             }
         }
         let w = segments + 1;
@@ -198,7 +219,7 @@ impl Mesh {
         let mut m = Mesh::default();
         for z in 0..=n {
             for x in 0..=n {
-                m.vertices.push(Vertex { pos: [x as f32 / n as f32 - 0.5, 0.0, z as f32 / n as f32 - 0.5], normal: [0.0, 1.0, 0.0] });
+                m.vertices.push(Vertex::new([x as f32 / n as f32 - 0.5, 0.0, z as f32 / n as f32 - 0.5], [0.0, 1.0, 0.0]));
             }
         }
         let w = n + 1;
@@ -284,6 +305,23 @@ impl Mesh {
             tris.push(lt);
         }
         flush(&mut out, &mut verts, &mut tris, &mut local);
+        // groups of consecutive meshlets (the greedy order keeps them local), bounded by a sphere
+        // around their meshlets' spheres
+        for (g, chunk) in out.meshlets.chunks(GROUP_MESHLETS).enumerate() {
+            let c = sphere_of(chunk.iter().map(|m| [m.sphere[0], m.sphere[1], m.sphere[2]]));
+            let r = chunk
+                .iter()
+                .map(|m| {
+                    dot(
+                        sub([m.sphere[0], m.sphere[1], m.sphere[2]], [c[0], c[1], c[2]]),
+                        sub([m.sphere[0], m.sphere[1], m.sphere[2]], [c[0], c[1], c[2]]),
+                    )
+                    .sqrt()
+                        + m.sphere[3]
+                })
+                .fold(0.0f32, f32::max);
+            out.groups.push(Group { sphere: [c[0], c[1], c[2], r], first: (g * GROUP_MESHLETS) as u32, count: chunk.len() as u32 });
+        }
         out
     }
 }
@@ -296,7 +334,8 @@ mod tests {
     fn meshlets_cover_every_triangle_within_limits() {
         for m in [Mesh::cube(), Mesh::sphere(24, 16), Mesh::plane(8), Mesh::capsule(0.25, 0.5, 16, 12)] {
             let ml = m.meshlets();
-            assert!(ml.meshlets.len() <= MAX_MESHLETS);
+            assert_eq!(ml.groups.iter().map(|g| g.count).sum::<u32>() as usize, ml.meshlets.len());
+            assert!(ml.groups.iter().all(|g| g.count as usize <= GROUP_MESHLETS));
             let mut rebuilt = Vec::new();
             for x in &ml.meshlets {
                 assert!(x.vertex_count as usize <= MAX_VERTICES && x.triangle_count as usize <= MAX_TRIANGLES);

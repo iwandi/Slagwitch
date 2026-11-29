@@ -30,7 +30,8 @@ Start reading at [docs/spec/00-overview.md](docs/spec/00-overview.md).
 [spec 03 §9](docs/spec/03-glue.md), [08 §4](docs/spec/08-physics.md), [09 §3](docs/spec/09-time-animation.md)) |
 | [`crates/se-host`](crates/se-host/src/lib.rs) | Host: open a project, hot reload of Slang jobs and config with data migration, polling file watcher (M5a); background builds (M5b) ([spec 04 §6](docs/spec/04-host.md)) |
 | [`crates/se-physics`](crates/se-physics/src/lib.rs) | Physics as engine content (P1): the `physics/` module (schema, contact pattern, Slang jobs ported from box3d's Soft Step solver: grid broadphase, sphere/box collision with SAT and clipping, graph-colored contact solver with substeps, warm starting, friction); restitution and island sleep (P2); joints and ragdolls (P3a); prismatic and wheel joints and vehicles (P3c); capsules, ray casts and the `physics_lib` Slang module for game jobs (P3b); shape casts, continuous collision and a character mover (P3d); convex hulls (P3e), up to 64 points as shared assets (A0); kinematic bodies for animation resolvers (A1); body setup helpers ([spec 08](docs/spec/08-physics.md)) |
-| [`crates/se-render`](crates/se-render/src/lib.rs) | GPU-resident rendering (M8a): Vulkan via ash, dense fabric mirror with change-driven uploads, GPU instance cull + LOD, task/mesh-shader meshlet draw, offscreen captures ([spec 07 §11](docs/spec/07-rendering.md)) |
+| [`crates/se-render`](crates/se-render/src/lib.rs) | GPU-resident rendering (M8a): Vulkan via ash, dense fabric mirror with change-driven uploads, GPU instance cull + LOD, compute meshlet cull + mesh-shader draw, offscreen captures; meshes and materials as fabric assets drawn by meshlet groups (M8b) ([spec 07 §7.1, §11](docs/spec/07-rendering.md)) |
+| [`crates/se-import`](crates/se-import/src/lib.rs) | Asset import through Assimp (glTF, FBX, OBJ, Collada, PLY, STL): meshes, materials and node hierarchies into fabric assets; spawning models ([spec 07 §7.1](docs/spec/07-rendering.md)) |
 
 ```powershell
 powershell -File tools\check.ps1     # fmt, clippy, tests, no_std build
@@ -53,6 +54,7 @@ Slang and LLVM are built from source. See [docs/spec/04-host.md §8](docs/spec/0
 ```powershell
 powershell -File tools\build-llvm.ps1    # LLVM 21.1.2 + clang -> third_party\llvm-21.1.2
 powershell -File tools\build-slang.ps1   # Slang 2026.8 + patches -> third_party\slang-src-2026.8
+powershell -File tools\build-assimp.ps1  # Assimp 6.0.6 (static, /MD) -> third_party\assimp-6.0.6, for se-import
 ```
 
 Spikes: [S1 ABI](spikes/s1-slang-cpu/README.md) · [S2 reflection](spikes/s2-reflection/README.md) · [S4/S4b performance](spikes/s4-perf/README.md) · [S5 job model](spikes/s5-job-model/README.md) · [R0 Vulkan](spikes/r0-vulkan/README.md)

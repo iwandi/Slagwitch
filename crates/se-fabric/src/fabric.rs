@@ -94,6 +94,11 @@ pub enum FabricError {
     IdSpaceExhausted,
     RowTooLarge,
     Corrupt(&'static str),
+    /// Asset blobs (A0): not an asset type, not whole elements, no such blob, larger than a block.
+    NotAsset,
+    AssetSize,
+    NoSuchAsset,
+    AssetTooLarge,
 }
 
 impl From<ArenaError> for FabricError {
@@ -1842,7 +1847,283 @@ impl Fabric {
             }
             st.live_instances += live;
         }
+        self.validate_assets()?;
         Ok(st)
+    }
+}
+
+// ---- asset blobs (A0, spec 09 §4.4, 07 §7) ---------------------------------------------------------
+// Each asset type's stream descriptor (asset types have no pages) holds an index block: header
+// `count` blobs, `capacity` entries, `aux` = (current slab, bytes used in it, dead slab bytes, slab
+// bytes in all), then per blob `(block, byte offset, elements, flags)`. Blobs up to
+// ASSET_SLAB_MAX bytes are packed into 64 KiB slabs (chained through `next`); larger ones get a
+// block of their own (flag ASSET_OWN). Everything lives in arena blocks, so snapshots, reloads and
+// the GPU mirror (which copies the arena at identical offsets) carry the assets. Load-time work:
+// no heap allocation, but blocks may be allocated and freed.
+const ASSET_SLAB_ORDER: u8 = 16;
+const ASSET_SLAB_MAX: usize = 16 << 10;
+const ASSET_ALIGN: usize = 16;
+const ASSET_OWN: u32 = 1;
+
+impl Fabric {
+    fn asset_ix(&self, c: u32) -> BlockRef {
+        BlockRef(self.stream(c)._pad2[0])
+    }
+    fn set_asset_ix(&mut self, c: u32, b: BlockRef) {
+        let mut sd = self.stream(c);
+        sd._pad2[0] = b.0;
+        self.set_stream(c, sd);
+    }
+    fn ix_aux(&self, ix: BlockRef, k: usize) -> u32 {
+        u32::from_le_bytes(self.hdr(ix).aux[k * 4..k * 4 + 4].try_into().unwrap())
+    }
+    fn set_ix_aux(&mut self, ix: BlockRef, k: usize, v: u32) {
+        self.hdr_mut(ix).aux[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn asset_entry(&self, ix: BlockRef, id: u32) -> [u32; 4] {
+        unsafe { rd(self.arena.ptr(ix).add(64 + 16 * id as usize)) }
+    }
+    fn set_asset_entry(&mut self, ix: BlockRef, id: u32, e: [u32; 4]) {
+        unsafe { wr(self.arena.ptr(ix).add(64 + 16 * id as usize), e) }
+    }
+    fn check_asset(&self, c: u32) -> Result<(), FabricError> {
+        if c < self.sch().component_count() && self.sch().is_asset(c) { Ok(()) } else { Err(FabricError::NotAsset) }
+    }
+
+    /// Element size of asset type `c` (its struct's C layout).
+    pub fn asset_stride(&self, c: u32) -> usize {
+        self.sch().c_stride(c)
+    }
+    /// Blobs of asset type `c` (ids `0..count`).
+    pub fn asset_count(&self, c: u32) -> u32 {
+        if self.check_asset(c).is_err() {
+            return 0;
+        }
+        let ix = self.asset_ix(c);
+        if ix.0 == 0 { 0 } else { self.hdr(ix).count }
+    }
+    /// The index block of asset type `c` (0: none yet): what `Asset<T>` binds. Changes when the
+    /// index grows; `stream_epoch(c)` changes with every upload.
+    pub fn asset_index(&self, c: u32) -> u32 {
+        if self.check_asset(c).is_err() { 0 } else { self.asset_ix(c).0 }
+    }
+    /// The bytes of blob `id` of asset type `c` (C layout, `asset_stride` per element).
+    pub fn asset(&self, c: u32, id: u32) -> Option<&[u8]> {
+        if id >= self.asset_count(c) {
+            return None;
+        }
+        let [b, off, n, _] = self.asset_entry(self.asset_ix(c), id);
+        if n == 0 {
+            return Some(&[]);
+        }
+        let len = n as usize * self.asset_stride(c);
+        Some(unsafe { core::slice::from_raw_parts(self.arena.ptr(BlockRef(b)).add(off as usize), len) })
+    }
+
+    /// Uploads a blob of asset type `c` (whole elements in C layout) and returns its id.
+    pub fn add_asset(&mut self, c: u32, bytes: &[u8]) -> Result<u32, FabricError> {
+        self.check_asset(c)?;
+        if !bytes.len().is_multiple_of(self.asset_stride(c)) {
+            return Err(FabricError::AssetSize);
+        }
+        let n = self.asset_count(c);
+        let ix = self.asset_index_for(c, n + 1)?;
+        let e = self.place_asset(c, ix, bytes)?;
+        self.set_asset_entry(ix, n, e);
+        self.hdr_mut(ix).count = n + 1;
+        self.touch_stream(c);
+        Ok(n)
+    }
+
+    /// Replaces blob `id` of asset type `c`. The old bytes are freed (own block) or become dead
+    /// slab space, compacted once it outweighs the live slab bytes.
+    pub fn set_asset(&mut self, c: u32, id: u32, bytes: &[u8]) -> Result<(), FabricError> {
+        self.check_asset(c)?;
+        if !bytes.len().is_multiple_of(self.asset_stride(c)) {
+            return Err(FabricError::AssetSize);
+        }
+        if id >= self.asset_count(c) {
+            return Err(FabricError::NoSuchAsset);
+        }
+        let ix = self.asset_ix(c);
+        let old = self.asset_entry(ix, id);
+        let e = self.place_asset(c, ix, bytes)?;
+        self.set_asset_entry(ix, id, e);
+        if old[3] & ASSET_OWN != 0 {
+            self.arena.free(BlockRef(old[0]));
+        } else if old[2] > 0 {
+            let dead = self.ix_aux(ix, 2) + (old[2] as usize * self.asset_stride(c)) as u32;
+            self.set_ix_aux(ix, 2, dead);
+            if dead > (1 << ASSET_SLAB_ORDER) && 2 * dead > self.ix_aux(ix, 3) {
+                self.compact_assets(c)?;
+            }
+        }
+        self.touch_stream(c);
+        Ok(())
+    }
+
+    /// The index block with room for `need` entries (created or grown).
+    fn asset_index_for(&mut self, c: u32, need: u32) -> Result<BlockRef, FabricError> {
+        let ix = self.asset_ix(c);
+        if ix.0 != 0 && self.hdr(ix).capacity >= need {
+            return Ok(ix);
+        }
+        let entries = (need as usize).max(if ix.0 == 0 { 64 } else { 2 * self.hdr(ix).capacity as usize });
+        let order = order_for(64 + 16 * entries, self.arena.min_order());
+        if order > self.arena.max_order() {
+            return Err(FabricError::AssetTooLarge);
+        }
+        let nb = self.arena.alloc_zeroed(order, Kind::Directory)?;
+        let cap = (((1usize << order) - 64) / 16) as u32;
+        if ix.0 != 0 {
+            let h = *self.hdr(ix);
+            unsafe { core::ptr::copy_nonoverlapping(self.arena.ptr(ix).add(64), self.arena.ptr(nb).add(64), 16 * h.count as usize) };
+            let nh = self.hdr_mut(nb);
+            nh.count = h.count;
+            nh.aux = h.aux;
+            self.arena.free(ix);
+        }
+        let nh = self.hdr_mut(nb);
+        nh.stream_id = c;
+        nh.capacity = cap;
+        self.set_asset_ix(c, nb);
+        Ok(nb)
+    }
+
+    /// Copies `bytes` into a slab or a block of their own: the blob's index entry.
+    fn place_asset(&mut self, c: u32, ix: BlockRef, bytes: &[u8]) -> Result<[u32; 4], FabricError> {
+        let n = (bytes.len() / self.asset_stride(c)) as u32;
+        if n == 0 {
+            return Ok([0, 0, 0, 0]);
+        }
+        if bytes.len() <= ASSET_SLAB_MAX {
+            let (mut slab, mut at) = (BlockRef(self.ix_aux(ix, 0)), (self.ix_aux(ix, 1) as usize).next_multiple_of(ASSET_ALIGN));
+            if slab.0 == 0 || at + bytes.len() > 1 << ASSET_SLAB_ORDER {
+                let nb = self.arena.alloc(ASSET_SLAB_ORDER, Kind::Asset)?;
+                let h = self.hdr_mut(nb);
+                h.stream_id = c;
+                h.next = if slab.0 == 0 { BlockRef::NONE } else { slab };
+                slab = nb;
+                at = 64;
+                self.set_ix_aux(ix, 0, slab.0);
+            }
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.arena.ptr(slab).add(at), bytes.len()) };
+            self.set_ix_aux(ix, 1, (at + bytes.len()) as u32);
+            let total = self.ix_aux(ix, 3) + bytes.len() as u32;
+            self.set_ix_aux(ix, 3, total);
+            return Ok([slab.0, at as u32, n, 0]);
+        }
+        let order = order_for(64 + bytes.len(), self.arena.min_order());
+        if order > self.arena.max_order() {
+            return Err(FabricError::AssetTooLarge);
+        }
+        let b = self.arena.alloc(order, Kind::Asset)?;
+        self.hdr_mut(b).stream_id = c;
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.arena.ptr(b).add(64), bytes.len()) };
+        Ok([b.0, 64, n, ASSET_OWN])
+    }
+
+    /// Moves the live slab blobs of asset type `c` into fresh slabs and frees the old ones.
+    fn compact_assets(&mut self, c: u32) -> Result<(), FabricError> {
+        let ix = self.asset_ix(c);
+        let old = BlockRef(self.ix_aux(ix, 0));
+        for k in 0..4 {
+            self.set_ix_aux(ix, k, 0);
+        }
+        let stride = self.asset_stride(c);
+        for id in 0..self.hdr(ix).count {
+            let e = self.asset_entry(ix, id);
+            if e[3] & ASSET_OWN != 0 || e[2] == 0 {
+                continue;
+            }
+            // the old slabs stay allocated until every blob moved
+            let src = unsafe { core::slice::from_raw_parts(self.arena.ptr(BlockRef(e[0])).add(e[1] as usize), e[2] as usize * stride) };
+            let e2 = self.place_asset(c, ix, src)?;
+            self.set_asset_entry(ix, id, e2);
+        }
+        self.free_chain(old);
+        Ok(())
+    }
+
+    fn free_chain(&mut self, mut b: BlockRef) {
+        while b.0 != 0 && b.is_some() {
+            let next = self.hdr(b).next;
+            self.arena.free(b);
+            b = next;
+        }
+    }
+
+    /// Frees every block of the asset store with index block `ix` (removed asset types).
+    fn free_asset_store(&mut self, ix: BlockRef) {
+        if ix.0 == 0 {
+            return;
+        }
+        for id in 0..self.hdr(ix).count {
+            let e = self.asset_entry(ix, id);
+            if e[3] & ASSET_OWN != 0 {
+                self.arena.free(BlockRef(e[0]));
+            }
+        }
+        self.free_chain(BlockRef(self.ix_aux(ix, 0)));
+        self.arena.free(ix);
+    }
+
+    /// Re-stamps an asset store's blocks with the asset type's new id (in-place reloads).
+    fn restamp_asset_store(&mut self, ix: BlockRef, c: u32, epoch: u32) -> (u64, u64) {
+        let (mut blocks, mut bytes) = (0u64, 0u64);
+        if ix.0 == 0 {
+            return (0, 0);
+        }
+        let mut stamp = |f: &mut Fabric, b: BlockRef| {
+            let h = f.hdr_mut(b);
+            h.stream_id = c;
+            h.schema_epoch = epoch;
+            blocks += 1;
+            bytes += 1u64 << h.order;
+        };
+        stamp(self, ix);
+        for id in 0..self.hdr(ix).count {
+            let e = self.asset_entry(ix, id);
+            if e[3] & ASSET_OWN != 0 {
+                stamp(self, BlockRef(e[0]));
+            }
+        }
+        let mut b = BlockRef(self.ix_aux(ix, 0));
+        while b.0 != 0 && b.is_some() {
+            stamp(self, b);
+            b = self.hdr(b).next;
+        }
+        (blocks, bytes)
+    }
+
+    /// Invariants of every asset store: index and blobs in blocks of the right kind and owner.
+    fn validate_assets(&self) -> Result<(), FabricError> {
+        let s = self.sch();
+        for c in 0..s.component_count() {
+            if !s.is_asset(c) {
+                continue;
+            }
+            let ix = self.asset_ix(c);
+            if ix.0 == 0 {
+                continue;
+            }
+            let h = self.hdr(ix);
+            if h.kind() != Some(Kind::Directory) || h.stream_id != c || h.count > h.capacity {
+                return Err(FabricError::Corrupt("asset index block"));
+            }
+            let stride = s.c_stride(c);
+            for id in 0..h.count {
+                let [b, off, n, _] = self.asset_entry(ix, id);
+                if n == 0 {
+                    continue;
+                }
+                let bh = self.hdr(BlockRef(b));
+                if bh.kind() != Some(Kind::Asset) || off as usize + n as usize * stride > 1usize << bh.order {
+                    return Err(FabricError::Corrupt("asset blob outside its block"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2249,6 +2530,18 @@ impl Fabric {
         }
         stats.instances_converted = converted.iter().filter(|&&c| c).count() as u32;
         nf.validate()?;
+        // asset blobs of asset types that keep their layout (A0); others start empty
+        for nc in 2..ns.component_count() {
+            let Some(oc) = plan.components[nc as usize] else { continue };
+            if !(ns.is_asset(nc) && os.is_asset(oc) && same_layout(oc, nc)) {
+                continue;
+            }
+            for id in 0..self.asset_count(oc) {
+                let b = self.asset(oc, id).unwrap();
+                stats.bytes_copied += b.len() as u64;
+                nf.add_asset(nc, b)?;
+            }
+        }
         Ok((nf, stats))
     }
 }
@@ -2388,6 +2681,10 @@ impl Fabric {
             .map(|nc| {
                 let Some(oc) = plan.components[nc as usize] else { return false };
                 if nc < 2 {
+                    return true;
+                }
+                // asset stores with the same layout stay where they are (A0)
+                if ns.is_asset(nc) && os.is_asset(oc) && same_layout(oc, nc) {
                     return true;
                 }
                 if ns.is_type_only(nc) || os.is_type_only(oc) || !same_layout(oc, nc) {
@@ -2700,6 +2997,22 @@ impl Fabric {
                 let h = self.hdr_mut(b);
                 h.stream_id = nc;
                 h.schema_epoch = epoch;
+            }
+        }
+        for nc in 0..ns.component_count() {
+            if kept[nc as usize] && ns.is_asset(nc) {
+                let ix = self.asset_ix(nc);
+                let (b, n) = self.restamp_asset_store(ix, nc, epoch);
+                stats.blocks_copied += b as u32;
+                stats.bytes_copied += n;
+            }
+        }
+        // asset stores of removed asset types, or whose layout changed
+        for oc in 0..os.component_count() {
+            let keep = (0..ns.component_count()).any(|nc| kept[nc as usize] && plan.components[nc as usize] == Some(oc));
+            if os.is_asset(oc) && !keep {
+                let ix = BlockRef(self.stream_in(old_root.streams_block, oc)._pad2[0]);
+                self.free_asset_store(ix);
             }
         }
         // old streams that were rebuilt or removed

@@ -13,9 +13,13 @@ fn meshes() -> Vec<Mesh> {
     vec![Mesh::cube(), Mesh::sphere_lods(24, 16, 3), Mesh::plane(8)]
 }
 
-fn renderer(rt: &Runtime, test: &str) -> Option<Renderer> {
+/// The renderer over `rt`'s fabric; stores the test meshes (ids 0, 1, 2) in it the first time.
+fn renderer(rt: &mut Runtime, test: &str) -> Option<Renderer> {
     let cfg = RenderConfig { validation: true, out_dir: out_dir(test), vsync: true };
-    match Renderer::new(Target::Offscreen { width: W, height: H }, rt.fabric(), &meshes(), &cfg) {
+    if se_render::assets::mesh_count(rt.fabric()) == 0 {
+        se_render::store_meshes(rt.fabric_mut(), &meshes(), &[]).unwrap();
+    }
+    match Renderer::new(Target::Offscreen { width: W, height: H }, rt.fabric(), &cfg) {
         Ok(mut r) => {
             r.stats = true;
             Some(r)
@@ -43,7 +47,7 @@ fn the_gpu_reads_the_mirror_like_the_cpu() {
     let mut rt = runtime("gpu_probe", 2);
     let props = grid(rt.fabric_mut(), "prop", 2000, 50, 3);
     let spinners = grid(rt.fabric_mut(), "spinner", 600, 30, 3);
-    let Some(mut r) = renderer(&rt, "gpu_probe") else { return };
+    let Some(mut r) = renderer(&mut rt, "gpu_probe") else { return };
     let cam = Camera::look_at([0.0, 20.0, 30.0], [0.0, 0.0, -30.0]);
     for _ in 0..4 {
         rt.run_frame(1.0 / 60.0).unwrap();
@@ -89,7 +93,7 @@ fn offscreen_pixels_follow_the_fabric() {
     f.write(id, color, [1.0f32, 0.0, 0.0, 1.0]);
     f.write(id, mesh, 0u32);
     f.write(id, speed, 0.0f32);
-    let Some(mut r) = renderer(&rt, "gpu_pixels") else { return };
+    let Some(mut r) = renderer(&mut rt, "gpu_pixels") else { return };
     let cam = Camera::look_at([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
     rt.run_frame(1.0 / 60.0).unwrap();
     let img = r.render_capture(&mut rt, &cam).unwrap();
@@ -125,7 +129,7 @@ fn offscreen_pixels_follow_the_fabric() {
 fn culling_changes_the_work_not_the_image() {
     let mut rt = runtime("gpu_cull", 2);
     grid(rt.fabric_mut(), "prop", 900, 30, 2);
-    let Some(mut r) = renderer(&rt, "gpu_cull") else { return };
+    let Some(mut r) = renderer(&mut rt, "gpu_cull") else { return };
     let cam = Camera::look_at([-6.0, 3.0, 2.0], [4.0, 0.0, -20.0]);
     rt.run_frame(1.0 / 60.0).unwrap();
     let mut run = |r: &mut Renderer, c: Culling| {
@@ -156,7 +160,7 @@ fn every_instance_in_view_is_drawn() {
     let mut rt = runtime("gpu_all", 4);
     let n = 140_000;
     grid(rt.fabric_mut(), "prop", n, 375, 2);
-    let Some(mut r) = renderer(&rt, "gpu_all") else { return };
+    let Some(mut r) = renderer(&mut rt, "gpu_all") else { return };
     // straight down from far above: everything is in view
     let cam = Camera { near: 0.5, ..Camera::look_at([0.0, 2500.0, -380.0], [0.0, 0.0, -381.0]) };
     let mut st = None;

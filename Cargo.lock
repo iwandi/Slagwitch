@@ -72,6 +72,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "se-import"
+version = "0.1.0"
+dependencies = [
+ "se-exec",
+ "se-fabric",
+ "se-render",
+ "se-schema",
+ "se-slang",
+]
+
+[[package]]
 name = "se-physics"
 version = "0.1.0"
 dependencies = [

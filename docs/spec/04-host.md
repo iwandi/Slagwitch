@@ -117,6 +117,7 @@ The kernel compiler is built from source, and no prebuilt Slang or LLVM binaries
 |---|---|---|
 | `tools/msvc-env.ps1` | Loads the MSVC x64 environment and puts the VS-bundled CMake + Ninja first on PATH | — |
 | `tools/build-llvm.ps1` | Clones `llvmorg-21.1.2` and builds LLVM + clang with the same options as Slang's `external/build-llvm.sh` (static CRT, X86/ARM/AArch64, no tools/tests) | `third_party/llvm-21.1.2` |
+| `tools/build-assimp.ps1` | Clones Assimp `v6.0.6`, builds it static with the DLL C runtime (/MD), importers glTF, FBX, OBJ, Collada, PLY, STL, no exporters, tools or tests; `tools/build-assimp-shim.ps1` (run by `se-import`'s build script) compiles the C shim against it | `third_party/assimp-6.0.6` |
 | `tools/build-slang.ps1` | Clones Slang `v2026.8` with submodules, applies `tools/patches/slang-2026.8-*.patch`, builds with `USE_SYSTEM_LLVM`, DXIL/tests/gfx off (no binary downloads) | `third_party/slang-src-2026.8` (incl. `slang-llvm.dll`) |
 | `tools/link-kernel-dll.ps1` | Links a slang-llvm kernel object into a DLL exporting all entry points | kernel DLL |
 

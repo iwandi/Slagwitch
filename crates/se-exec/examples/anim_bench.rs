@@ -70,11 +70,10 @@ fn setup(rt: &mut Runtime, mode: Mode) {
     let crate_ = f.schema().find_pattern("crate").unwrap();
     let mut ids = Vec::new();
     f.spawn(crate_, N, |r| ids.extend(r)).unwrap();
-    let ex = rt.executor_mut();
     let clips: Vec<u32> = (0..16)
         .map(|k| {
             let k = k as f32;
-            ex.add_clip("Transform.pos", &[(0.0f32, [k, 0.0, 0.0]), (0.5 + 0.1 * k, [0.0, k, 1.0]), (2.0, [-k, 1.0, 0.0])]).unwrap()
+            rt.add_clip("Transform.pos", &[(0.0f32, [k, 0.0, 0.0]), (0.5 + 0.1 * k, [0.0, k, 1.0]), (2.0, [-k, 1.0, 0.0])]).unwrap()
         })
         .collect();
     let f = rt.fabric_mut();

@@ -37,7 +37,7 @@ pub fn configure(ex: &mut se_exec::Executor, gravity: [f32; 3], max_radius: f32,
     ex.set_uniform(j, "max_radius", max_radius).map_err(e)?;
     let j = ex.job_id("finalize").map_err(e)?;
     ex.set_uniform(j, "max_static_radius", max_static_radius).map_err(e)?;
-    sync_hulls(ex)
+    Ok(())
 }
 
 /// Collider shapes (`Collider.shape`).
@@ -217,7 +217,8 @@ impl Fields {
             if !f.has(id, c) {
                 f.add_component(f.handle(id), c).expect("Hull must be an optional component of the body's pattern");
             }
-            // the points are the hull's shared asset blob (`sync_hulls` uploads it)
+            // the points are the hull's shared asset blob in the fabric
+            sync_hulls(f).expect("hull points upload");
             f.write(id, count, h.points.len() as u32);
             f.write(id, inner, h.inner);
             f.write(id, points, h.id);

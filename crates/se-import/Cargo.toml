@@ -1,0 +1,16 @@
+[package]
+name = "se-import"
+description = "Slang-Eng asset import (spec 07 §7): models through Assimp into fabric assets (meshes, materials, node hierarchies)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }
+se-render = { path = "../se-render" }
+
+[dev-dependencies]
+se-schema = { path = "../se-schema" }
+se-slang = { path = "../se-slang" }
+se-exec = { path = "../se-exec" }

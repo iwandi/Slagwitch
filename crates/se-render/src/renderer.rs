@@ -1,8 +1,9 @@
 //! The M8a renderer (spec 07 §3–§6): fabric mirror upload, GPU instance cull, compute meshlet
 //! cull, mesh-shader draw. The CPU work per frame is independent of the instance count except for the
 //! mirror sync (changed pages only); everything per instance runs on the GPU.
+use crate::assets::AssetTypes;
 use crate::gpu::{self, Buffer, Gpu, Image, Mem};
-use crate::mesh::{MAX_MESHLETS, Mesh, Meshlet, Vertex};
+use crate::mesh::GROUP_MESHLETS;
 use crate::mirror::{Mirror, UploadStats};
 use crate::{shader, win32};
 use ash::vk;
@@ -14,19 +15,22 @@ use std::time::Instant;
 const FRAMES: usize = 2;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const OFFSCREEN: vk::Format = vk::Format::R8G8B8A8_SRGB;
-/// Draw records are 12 words (render.slang `Draw`).
-const DRAW_BYTES: u64 = 48;
+/// Draw records are 13 words (render.slang `Draw`: one per visible meshlet group).
+const DRAW_BYTES: u64 = 52;
+/// Words of the indirect buffer copied back: meshlet-cull grid, stats, draw count, draws wanted.
+const INDIRECT_WORDS: usize = 9;
+/// Indirect words at the start of a frame: empty grids, stats and counts zeroed; after the copied
+/// words come the mesh workgroup grid and the item count (render.slang `MESH_GRID`, `ITEM_COUNT`).
+const INDIRECT_INIT: [u32; 13] = [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0];
+/// Byte offset of the mesh workgroup grid in the indirect buffer.
+const MESH_GRID_OFFSET: u64 = 36;
 /// Items are (draw, meshlet) word pairs, one per mesh workgroup (render.slang `items`).
 const ITEM_BYTES: u64 = 8;
-/// Indirect words: meshlet-cull grid, stats, draw count, mesh grid, item count (render.slang).
-const INDIRECT_INIT: [u32; 12] = [0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0];
-/// Byte offset of the mesh workgroup grid in the indirect buffer (render.slang `MESH_GRID`).
-const MESH_GRID_OFFSET: u64 = 32;
 /// Workgroups per grid row: devices wrap the X count at 2^16 whatever they report (render.slang `GRID_ROW`).
 const GRID_ROW: u32 = 65535;
 const PROBE_WORDS: usize = 16;
-/// Storage-buffer bindings of the scene set (render.slang bindings 0..10).
-const BINDINGS: u32 = 11;
+/// Storage-buffer bindings of the scene set (render.slang bindings 0..5).
+const BINDINGS: u32 = 6;
 
 pub struct RenderConfig {
     /// Khronos validation layer (if installed).
@@ -70,7 +74,7 @@ pub struct Culling {
 /// Counters of one GPU frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GpuStats {
-    /// Instances the cull passed (draws).
+    /// Draws: visible meshlet groups of the instances the cull passed (one per small mesh).
     pub dispatched: u32,
     /// Draws the meshlet cull processed (equals `dispatched`; only with `Renderer::stats`).
     pub visible: u32,
@@ -111,17 +115,15 @@ struct View {
     cull_row: u32,
     lod_scale: f32,
     lod_px: f32,
+    // index blocks of the mesh asset types (render.slang `View`)
+    mesh_ix: u32,
+    vertex_ix: u32,
+    meshlet_ix: u32,
+    meshlet_vertex_ix: u32,
+    meshlet_triangle_ix: u32,
+    group_ix: u32,
+    material_ix: u32,
     item_capacity: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MeshInfo {
-    sphere: [f32; 4],
-    meshlet_offset: u32,
-    meshlet_count: u32,
-    lod_first: u32,
-    lod_count: u32,
 }
 
 /// One instance as the GPU reads it from the mirror (`Renderer::probe`).
@@ -145,6 +147,8 @@ struct FrameRes {
     queries: vk::QueryPool,
     used: bool,
     captured: bool,
+    /// Draws the cull wanted in this slot's last frame (grows `draws`).
+    wanted: u32,
 }
 
 struct Swapchain {
@@ -172,14 +176,13 @@ pub struct Renderer {
     finalize_items: vk::Pipeline,
     probe_pipe: vk::Pipeline,
     draw: vk::Pipeline,
-    geometry: [Buffer; 5],
+    assets: AssetTypes,
     probe: Buffer,
     capture: Buffer,
     frames: Vec<FrameRes>,
     mirror: Mirror,
     transform: u32,
     renderable: u32,
-    mesh_count: u32,
     /// Mesh workgroups one indirect draw can launch: the cap on (draw, meshlet) items per frame.
     max_items: u32,
     pub culling: Culling,
@@ -198,10 +201,11 @@ fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 impl Renderer {
-    /// Creates the device, compiles the scene shaders against `fabric`'s schema and uploads the
-    /// mesh table (`Renderable.mesh` indexes `meshes`). The schema must have `Transform { pos,
-    /// rot, scale }` and `Renderable { mesh, color }` (spec 07 §6.1).
-    pub fn new(target: Target, fabric: &Fabric, meshes: &[Mesh], cfg: &RenderConfig) -> Result<Renderer, String> {
+    /// Creates the device and compiles the scene shaders against `fabric`'s schema. The schema
+    /// must have `Transform { pos, rot, scale }`, `Renderable { mesh, color }` (spec 07 §6.1) and
+    /// the render module's mesh assets: `Renderable.mesh` is a `Mesh` asset id (`store_meshes`,
+    /// `se_import`). Meshes stored later are drawn too.
+    pub fn new(target: Target, fabric: &Fabric, cfg: &RenderConfig) -> Result<Renderer, String> {
         let s = fabric.schema();
         let comp = |n: &str| s.find_component(n).ok_or(format!("render needs component \"{n}\""));
         let (transform, renderable) = (comp("Transform")?, comp("Renderable")?);
@@ -220,56 +224,9 @@ impl Renderer {
         // mesh grid rows of GRID_ROW workgroups, one per item
         let max_items = mesh_props.max_mesh_work_group_total_count.min(mesh_props.max_mesh_work_group_count[1].saturating_mul(GRID_ROW));
 
-        // ---- geometry pool -----------------------------------------------------------------------
-        let (mut infos, mut mls, mut mverts, mut mtris, mut verts) =
-            (Vec::new(), Vec::<Meshlet>::new(), Vec::<u32>::new(), Vec::<u32>::new(), Vec::<Vertex>::new());
-        // entries 0..meshes.len() are the meshes (Renderable.mesh), their coarser levels follow
-        let mut levels: Vec<(usize, &Mesh)> = meshes.iter().enumerate().collect();
-        let mut next = meshes.len() as u32;
-        let mut lod_of = Vec::new();
-        for m in meshes {
-            lod_of.push((next, m.lods.len() as u32));
-            next += m.lods.len() as u32;
-        }
-        for (i, m) in meshes.iter().enumerate() {
-            levels.extend(m.lods.iter().map(|l| (i, l)));
-        }
-        for (k, &(i, m)) in levels.iter().enumerate() {
-            let b = m.meshlets();
-            if b.meshlets.len() > MAX_MESHLETS {
-                return Err(format!("mesh {i}: {} meshlets (at most {MAX_MESHLETS} in M8a)", b.meshlets.len()));
-            }
-            let (lod_first, lod_count) = if k < meshes.len() { lod_of[k] } else { (0, 0) };
-            infos.push(MeshInfo {
-                sphere: b.sphere,
-                meshlet_offset: mls.len() as u32,
-                meshlet_count: b.meshlets.len() as u32,
-                lod_first,
-                lod_count,
-            });
-            let (vbase, mvbase, tbase) = (verts.len() as u32, mverts.len() as u32, mtris.len() as u32);
-            mls.extend(b.meshlets.iter().map(|x| Meshlet {
-                vertex_offset: x.vertex_offset + mvbase,
-                triangle_offset: x.triangle_offset + tbase,
-                ..*x
-            }));
-            mverts.extend(b.vertices.iter().map(|v| v + vbase));
-            mtris.extend_from_slice(&b.triangles);
-            verts.extend_from_slice(&m.vertices);
-        }
+        // meshes and materials are fabric assets (spec 07 §7): read from the mirror every frame
+        let assets = AssetTypes::of(fabric)?;
         let ssbo = vk::BufferUsageFlags::STORAGE_BUFFER;
-        let upload = |bytes: &[u8]| -> Result<Buffer, String> {
-            let b = gpu.buffer(bytes.len() as u64, ssbo, Mem::Upload)?;
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.ptr, bytes.len()) };
-            Ok(b)
-        };
-        let geometry = [
-            upload(as_bytes(&infos))?,
-            upload(as_bytes(&mls))?,
-            upload(as_bytes(&mverts))?,
-            upload(as_bytes(&mtris))?,
-            upload(as_bytes(&verts))?,
-        ];
 
         // ---- pipelines -------------------------------------------------------------------------------
         let stages = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT;
@@ -358,7 +315,7 @@ impl Renderer {
                     mirror: gpu.buffer(1 << 20, ssbo, Mem::Upload)?,
                     view: gpu.buffer(std::mem::size_of::<View>() as u64, ssbo, Mem::Upload)?,
                     draws: gpu.buffer(DRAW_BYTES * 1024, ssbo, Mem::Device)?,
-                    items: gpu.buffer(ITEM_BYTES * 1024 * MAX_MESHLETS as u64, ssbo, Mem::Device)?,
+                    items: gpu.buffer(ITEM_BYTES * 1024 * GROUP_MESHLETS as u64, ssbo, Mem::Device)?,
                     indirect: gpu.buffer(
                         std::mem::size_of_val(&INDIRECT_INIT) as u64,
                         ssbo | vk::BufferUsageFlags::INDIRECT_BUFFER
@@ -366,12 +323,13 @@ impl Renderer {
                             | vk::BufferUsageFlags::TRANSFER_SRC,
                         Mem::Device,
                     )?,
-                    stats: gpu.buffer(32, vk::BufferUsageFlags::TRANSFER_DST, Mem::Readback)?,
+                    stats: gpu.buffer(4 * INDIRECT_WORDS as u64, vk::BufferUsageFlags::TRANSFER_DST, Mem::Readback)?,
                     queries: d
                         .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None)
                         .map_err(|e| format!("{e:?}"))?,
                     used: false,
                     captured: false,
+                    wanted: 0,
                 }
             };
             frames.push(f);
@@ -395,14 +353,13 @@ impl Renderer {
             finalize_items,
             probe_pipe,
             draw,
-            geometry,
+            assets,
             probe,
             capture,
             frames,
             mirror,
             transform,
             renderable,
-            mesh_count: meshes.len() as u32,
             max_items,
             culling: Culling { instance_frustum: true, meshlet_frustum: true, meshlet_cone: true },
             lod_px: 48.0,
@@ -414,7 +371,7 @@ impl Renderer {
             r.write_set(k);
         }
         eprintln!(
-            "se-render: {} (validation {}), mirror memory {}, scene shader {compile_ms:.0} ms, meshlets <= {} per frame",
+            "se-render: {} (validation {}), mirror memory {}, scene shader {compile_ms:.0} ms, draws <= {}",
             r.gpu.name,
             if r.gpu.validation { "on" } else { "off" },
             if r.frames[0].mirror.device_local {
@@ -436,19 +393,7 @@ impl Renderer {
 
     fn write_set(&self, k: usize) {
         let f = &self.frames[k];
-        let bufs = [
-            &f.mirror,
-            &f.view,
-            &self.geometry[0],
-            &self.geometry[1],
-            &self.geometry[2],
-            &self.geometry[3],
-            &self.geometry[4],
-            &f.draws,
-            &f.indirect,
-            &self.probe,
-            &f.items,
-        ];
+        let bufs = [&f.mirror, &f.view, &f.draws, &f.indirect, &self.probe, &f.items];
         let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
             bufs.iter().map(|b| [vk::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: vk::WHOLE_SIZE }]).collect();
         let writes: Vec<_> = infos
@@ -471,7 +416,8 @@ impl Renderer {
         unsafe { d.wait_for_fences(&[self.frames[k].fence], true, u64::MAX).map_err(|e| format!("{e:?}"))? };
         let fr = &mut self.frames[k];
         let stats = if fr.used {
-            let w = unsafe { std::slice::from_raw_parts(fr.stats.ptr as *const u32, 8) };
+            let w = unsafe { std::slice::from_raw_parts(fr.stats.ptr as *const u32, INDIRECT_WORDS) };
+            fr.wanted = w[8];
             let mut ts = [0u64; 2];
             let gpu_ms = match unsafe { d.get_query_pool_results(fr.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64) } {
                 Ok(()) => ts[1].wrapping_sub(ts[0]) as f64 * self.gpu.timestamp_period as f64 * 1e-6,
@@ -490,12 +436,16 @@ impl Renderer {
             fr.mirror = self.gpu.buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Upload)?;
             changed = true;
         }
-        if fr.draws.size < ids * DRAW_BYTES {
+        // a draw per visible meshlet group: at least one per id, more when the cull wanted more
+        // (the frame that overflowed drops draws; the next has room)
+        let want = ids.max(fr.wanted as u64 + fr.wanted as u64 / 2).max(1024) * DRAW_BYTES;
+        if fr.draws.size < want {
             self.gpu.destroy_buffer(&fr.draws);
-            fr.draws = self.gpu.buffer((ids * DRAW_BYTES).next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
+            fr.draws = self.gpu.buffer(want.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
             changed = true;
         }
-        let items = (ids * MAX_MESHLETS as u64).min(self.max_items as u64) * ITEM_BYTES;
+        // up to GROUP_MESHLETS items per draw, capped at one mesh dispatch
+        let items = (fr.draws.size / DRAW_BYTES * GROUP_MESHLETS as u64).min(self.max_items as u64) * ITEM_BYTES;
         if fr.items.size < items {
             self.gpu.destroy_buffer(&fr.items);
             fr.items = self.gpu.buffer(items.next_power_of_two(), vk::BufferUsageFlags::STORAGE_BUFFER, Mem::Device)?;
@@ -526,7 +476,7 @@ impl Renderer {
             shift: lv.block_shift,
             transform_l1: f.stream_l1(self.transform),
             renderable_l1: f.stream_l1(self.renderable),
-            mesh_count: self.mesh_count,
+            mesh_count: f.asset_count(self.assets.mesh),
             flags: self.culling.meshlet_cone as u32
                 | (self.culling.meshlet_frustum as u32) << 1
                 | (self.culling.instance_frustum as u32) << 2
@@ -535,6 +485,13 @@ impl Renderer {
             cull_row: gx * 64,
             lod_scale: 0.5 * self.extent.height as f32 / (cam.fov_y * 0.5).tan(),
             lod_px: self.lod_px,
+            mesh_ix: f.asset_index(self.assets.mesh),
+            vertex_ix: f.asset_index(self.assets.vertex),
+            meshlet_ix: f.asset_index(self.assets.meshlet),
+            meshlet_vertex_ix: f.asset_index(self.assets.meshlet_vertex),
+            meshlet_triangle_ix: f.asset_index(self.assets.meshlet_triangle),
+            group_ix: f.asset_index(self.assets.group),
+            material_ix: f.asset_index(self.assets.material),
             item_capacity,
         }
     }
@@ -732,7 +689,12 @@ impl Renderer {
             d.cmd_end_rendering(cmd);
             // stats readback
             gpu::memory_barrier(d, cmd, (S::COMPUTE_SHADER | S::MESH_SHADER_EXT, A::SHADER_STORAGE_WRITE), (S::COPY, A::TRANSFER_READ));
-            d.cmd_copy_buffer(cmd, fr.indirect.buffer, fr.stats.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 32 }]);
+            d.cmd_copy_buffer(
+                cmd,
+                fr.indirect.buffer,
+                fr.stats.buffer,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4 * INDIRECT_WORDS as u64 }],
+            );
             let after = (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE);
             let xfer = (L::TRANSFER_SRC_OPTIMAL, S::COPY, A::TRANSFER_READ);
             if capture {
@@ -888,7 +850,7 @@ impl Drop for Renderer {
                     g.destroy_buffer(b);
                 }
             }
-            for b in self.geometry.iter().chain([&self.probe, &self.capture]) {
+            for b in [&self.probe, &self.capture] {
                 g.destroy_buffer(b);
             }
             g.device.destroy_pipeline(self.cull, None);
