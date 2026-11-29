@@ -88,11 +88,10 @@ fn jobs_sample_shared_assets() {
     let m = build("anim_assets", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
     let mut rt = runtime(&m, 2);
     let s = spawn(&mut rt, "sampler", 3);
-    let ex = rt.executor_mut();
-    let c0 = ex.add_asset_of("Curve", &[[0.0f32, 0.0], [1.0, 10.0]]).unwrap();
-    let c1 = ex.add_asset_of("Curve", &[[0.0f32, 5.0], [2.0, 1.0], [4.0, 3.0]]).unwrap();
+    let c0 = rt.add_asset_of("Curve", &[[0.0f32, 0.0], [1.0, 10.0]]).unwrap();
+    let c1 = rt.add_asset_of("Curve", &[[0.0f32, 5.0], [2.0, 1.0], [4.0, 3.0]]).unwrap();
     assert_eq!((c0, c1), (0, 1));
-    assert!(ex.add_asset_of("Curve", &[1.0f32]).is_err(), "elements must have the asset's layout");
+    assert!(rt.add_asset_of("Curve", &[1.0f32]).is_err(), "elements must have the asset's layout");
     for (i, (curve, at)) in [(c0, 0.25f32), (c1, 3.0), (7, 0.5)].into_iter().enumerate() {
         set(&mut rt, s[i], "Sampler.curve", curve);
         set(&mut rt, s[i], "Sampler.at", at);
@@ -103,9 +102,9 @@ fn jobs_sample_shared_assets() {
     assert_eq!((get::<f32>(&rt, s[2], "Sampler.value"), get::<u32>(&rt, s[2], "Sampler.keys")), (-1.0, 0), "an unknown id has no elements");
     assert_eq!(get::<u32>(&rt, s[1], "Sampler.keys"), 3);
     // replacing a blob: every job sees the new data next frame
-    let ty = rt.executor().asset_type("Curve").unwrap();
+    let ty = rt.asset_type("Curve").unwrap();
     let bytes: Vec<u8> = [0.0f32, 100.0].iter().flat_map(|x| x.to_ne_bytes()).collect();
-    rt.executor_mut().set_asset(ty, c0, &bytes).unwrap();
+    rt.set_asset(ty, c0, &bytes).unwrap();
     rt.run_frame(0.1).unwrap();
     assert_eq!(get::<f32>(&rt, s[0], "Sampler.value"), 100.0);
     assert_eq!(get::<f32>(&rt, s[1], "Sampler.value"), 2.0, "other blobs are unchanged");
@@ -117,12 +116,11 @@ fn animations_run_on_their_own_clocks() {
     let mut rt = runtime(&m, 3);
     let (door, light, widget) = (spawn(&mut rt, "door", 1)[0], spawn(&mut rt, "light", 1)[0], spawn(&mut rt, "widget", 1)[0]);
     // clips of 2 s whose values equal the clip time (times 1, 2, 3, 4 per lane)
-    let ex = rt.executor_mut();
-    let cd = ex.add_clip("Door.open", &[(0.0f32, 0.0f32), (2.0, 2.0)]).unwrap();
-    let cl = ex.add_clip("Light.color", &[(0.0f32, [0.0f32; 4]), (2.0, [2.0, 4.0, 6.0, 8.0])]).unwrap();
-    let cw = ex.add_clip("Widget.pos", &[(0.0f32, [0.0f32; 2]), (2.0, [2.0, -2.0])]).unwrap();
-    assert!(ex.add_clip("Door.open", &[(1.0f32, 0.0f32), (0.5, 1.0)]).is_err(), "keys must be ascending");
-    assert!(ex.add_clip("Door.open", &[(0.0f32, [0.0f32; 2])]).is_err(), "values must have the field's type");
+    let cd = rt.add_clip("Door.open", &[(0.0f32, 0.0f32), (2.0, 2.0)]).unwrap();
+    let cl = rt.add_clip("Light.color", &[(0.0f32, [0.0f32; 4]), (2.0, [2.0, 4.0, 6.0, 8.0])]).unwrap();
+    let cw = rt.add_clip("Widget.pos", &[(0.0f32, [0.0f32; 2]), (2.0, [2.0, -2.0])]).unwrap();
+    assert!(rt.add_clip("Door.open", &[(1.0f32, 0.0f32), (0.5, 1.0)]).is_err(), "keys must be ascending");
+    assert!(rt.add_clip("Door.open", &[(0.0f32, [0.0f32; 2])]).is_err(), "values must have the field's type");
     for (id, a, clip, clock) in [
         (door, "Animator_Door_open", cd, CLOCK_WORLD),
         (light, "Animator_Light_color", cl, CLOCK_GAME),
@@ -171,8 +169,7 @@ fn tracks_blend_in_layers() {
     let m = build("anim_tracks", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
     let mut rt = runtime(&m, 4);
     let c = spawn(&mut rt, "crate", 5);
-    let ex = rt.executor_mut();
-    let mut clip = |v: [f32; 3]| ex.add_clip("Transform.pos", &[(0.0f32, v)]).unwrap();
+    let mut clip = |v: [f32; 3]| rt.add_clip("Transform.pos", &[(0.0f32, v)]).unwrap();
     let (x2, y4, ones, x2b, nines, x4, z10, x1) = (
         clip([2.0, 0.0, 0.0]),
         clip([0.0, 4.0, 0.0]),
@@ -222,7 +219,7 @@ fn kinematic_resolver_drives_bodies() {
     let m = build("anim_kinematic", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
     let mut rt = runtime(&m, 2);
     let b = spawn(&mut rt, "body", 2);
-    let clip = rt.executor_mut().add_clip("Transform.pos", &[(0.0f32, [0.0f32; 3]), (1.0, [10.0, 0.0, 0.0])]).unwrap();
+    let clip = rt.add_clip("Transform.pos", &[(0.0f32, [0.0f32; 3]), (1.0, [10.0, 0.0, 0.0])]).unwrap();
     // body 0: an animator on the game clock; body 1: a track on the game clock
     add(&mut rt, b[0], "Animator_Transform_pos");
     set(&mut rt, b[0], "Animator_Transform_pos.clip", clip);
@@ -257,9 +254,8 @@ fn rotations_slerp_and_steps_hold() {
     let mut rt = runtime(&m, 2);
     let (sp, sr) = (spawn(&mut rt, "spinner", 1)[0], spawn(&mut rt, "sprite", 1)[0]);
     let h = std::f32::consts::FRAC_1_SQRT_2;
-    let ex = rt.executor_mut();
-    let cr = ex.add_clip("Spinner.rot", &[(0.0f32, [0.0f32, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, h, h])]).unwrap();
-    let cs = ex.add_clip("Sprite.frame", &[(0.0f32, 0u32), (0.25, 1), (0.5, 2), (0.75, 3), (1.0, 3)]).unwrap();
+    let cr = rt.add_clip("Spinner.rot", &[(0.0f32, [0.0f32, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, h, h])]).unwrap();
+    let cs = rt.add_clip("Sprite.frame", &[(0.0f32, 0u32), (0.25, 1), (0.5, 2), (0.75, 3), (1.0, 3)]).unwrap();
     set(&mut rt, sp, "Animator_Spinner_rot.clip", cr);
     set(&mut rt, sr, "Animator_Sprite_frame.clip", cs);
     let mut frames = Vec::new();
@@ -282,7 +278,7 @@ fn events_fire_when_keys_are_crossed() {
     let mut rt = runtime(&m, 2);
     let d = spawn(&mut rt, "door", 2);
     // a knock at 0.25 s (event 7) and at the clip's end (event 9)
-    let clip = rt.executor_mut().add_clip_events("Door.open", &[(0.0f32, 0.0f32, 0), (0.25, 0.5, 7), (0.5, 1.0, 9)]).unwrap();
+    let clip = rt.add_clip_events("Door.open", &[(0.0f32, 0.0f32, 0), (0.25, 0.5, 7), (0.5, 1.0, 9)]).unwrap();
     for (&id, wrap) in d.iter().zip([LOOP, CLAMP]) {
         set(&mut rt, id, "Animator_Door_open.clip", clip);
         set(&mut rt, id, "Animator_Door_open.wrap", wrap);
@@ -312,15 +308,14 @@ fn animation_is_deterministic_across_threads() {
         let crates = spawn(&mut rt, "crate", 3000);
         let bodies = spawn(&mut rt, "body", 2000);
         let doors = spawn(&mut rt, "door", 1000);
-        let ex = rt.executor_mut();
         let clips: Vec<u32> = (0..16)
             .map(|k| {
                 let k = k as f32;
-                ex.add_clip("Transform.pos", &[(0.0f32, [k, 0.0, -k]), (0.3 + 0.08 * k, [1.0, k * 0.5, 2.0]), (1.7, [-k, 1.0, 0.25])])
+                rt.add_clip("Transform.pos", &[(0.0f32, [k, 0.0, -k]), (0.3 + 0.08 * k, [1.0, k * 0.5, 2.0]), (1.7, [-k, 1.0, 0.25])])
                     .unwrap()
             })
             .collect();
-        let door = ex.add_clip_events("Door.open", &[(0.0f32, 0.0f32, 1), (0.4, 1.0, 2), (0.9, 0.0, 0)]).unwrap();
+        let door = rt.add_clip_events("Door.open", &[(0.0f32, 0.0f32, 1), (0.4, 1.0, 2), (0.9, 0.0, 0)]).unwrap();
         for (i, &c) in crates.iter().enumerate() {
             track(&mut rt, c, clips[i % 16], 0.6, 0, 0);
             track(&mut rt, c, clips[(i * 7 + 3) % 16], 0.3 + (i % 5) as f32 * 0.1, (i % 3) as u32, (i % 2) as u32);
@@ -381,7 +376,7 @@ fn cubic_channels_pass_smoothly_through_their_keys() {
     let m = build("anim_cubic", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
     let mut rt = runtime(&m, 2);
     let l = spawn(&mut rt, "light", 1)[0];
-    let clip = rt.executor_mut().add_clip("Light.intensity", &[(0.0f32, 0.0f32), (1.0, 1.0), (2.0, 0.0)]).unwrap();
+    let clip = rt.add_clip("Light.intensity", &[(0.0f32, 0.0f32), (1.0, 1.0), (2.0, 0.0)]).unwrap();
     set(&mut rt, l, "Animator_Light_intensity.clip", clip);
     set(&mut rt, l, "Animator_Light_intensity.wrap", CLAMP);
     let mut seen = Vec::new();
@@ -408,10 +403,9 @@ fn animators_crossfade_between_clips() {
     let m = build("anim_crossfade", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
     let mut rt = runtime(&m, 2);
     let (w, sp) = (spawn(&mut rt, "widget", 1)[0], spawn(&mut rt, "sprite", 1)[0]);
-    let ex = rt.executor_mut();
     let (a, b) =
-        (ex.add_clip("Widget.pos", &[(0.0f32, [0.0f32, 0.0])]).unwrap(), ex.add_clip("Widget.pos", &[(0.0f32, [10.0f32, -10.0])]).unwrap());
-    let (s1, s2) = (ex.add_clip("Sprite.frame", &[(0.0f32, 1u32)]).unwrap(), ex.add_clip("Sprite.frame", &[(0.0f32, 2u32)]).unwrap());
+        (rt.add_clip("Widget.pos", &[(0.0f32, [0.0f32, 0.0])]).unwrap(), rt.add_clip("Widget.pos", &[(0.0f32, [10.0f32, -10.0])]).unwrap());
+    let (s1, s2) = (rt.add_clip("Sprite.frame", &[(0.0f32, 1u32)]).unwrap(), rt.add_clip("Sprite.frame", &[(0.0f32, 2u32)]).unwrap());
     set(&mut rt, w, "Animator_Widget_pos.clip", a);
     set(&mut rt, sp, "Animator_Sprite_frame.clip", s1);
     rt.run_frame(0.125).unwrap();
@@ -445,9 +439,8 @@ fn one_track_instance_drives_several_channels() {
     let m = build("anim_tween", &["jobs/anim.slang"]).unwrap_or_else(|e| panic!("{e}"));
     let mut rt = runtime(&m, 2);
     let (w, l, t) = (spawn(&mut rt, "widget", 1)[0], spawn(&mut rt, "light", 1)[0], spawn(&mut rt, "tween", 1)[0]);
-    let ex = rt.executor_mut();
-    let wp = ex.add_clip("Widget.pos", &[(0.0f32, [4.0f32, 8.0])]).unwrap();
-    let lc = ex.add_clip("Light.color", &[(0.0f32, [1.0f32, 0.5, 0.0, 1.0])]).unwrap();
+    let wp = rt.add_clip("Widget.pos", &[(0.0f32, [4.0f32, 8.0])]).unwrap();
+    let lc = rt.add_clip("Light.color", &[(0.0f32, [1.0f32, 0.5, 0.0, 1.0])]).unwrap();
     let (hw, hl) = (rt.fabric().handle(w).0, rt.fabric().handle(l).0);
     for (comp, target, clip) in [("Track_Widget_pos", hw, wp), ("Track_Light_color", hl, lc)] {
         set(&mut rt, t, &format!("{comp}.target"), target);

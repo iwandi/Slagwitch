@@ -2,10 +2,11 @@
 // schema.slang: the cull reads Transform and Renderable straight from the fabric mirror with the
 // same generated loaders the CPU jobs use (G1), walking the mirrored page tables by id (§4.1).
 //
-//   cullMain   compute, one thread per instance id: frustum test of the mesh's bounding sphere,
-//              appends a Draw and bumps the task-group count of the indirect dispatch
-//   taskMain   one workgroup per visible instance, one thread per meshlet (<= 32 per mesh):
-//              frustum + normal-cone culling, surviving meshlets go to the payload
+//   cullMain   compute, one thread per instance id: frustum test of the mesh's bounding sphere
+//              and of each of its meshlet groups, one Draw per visible group (spec 07 §7)
+//   taskMain   TASK_DRAWS draws per workgroup, one thread per draw: frustum + normal-cone culling
+//              of the group's meshlets (<= 32), surviving meshlets go to the payload
+// Geometry is read from the fabric mirror: the render module's mesh assets (Asset<T>, A0).
 //   meshMain   one workgroup per meshlet, one thread per vertex (<= 64 vertices, <= 124 triangles)
 //   fragMain   lambert + hemisphere ambient
 import fabric;
@@ -22,38 +23,21 @@ public struct View
     uint shift;          // block shift (words)
     uint transform_l1;   // L1 page-table blocks of Transform and Renderable in the mirror
     uint renderable_l1;
-    uint mesh_count;
+    uint mesh_count;     // Mesh assets (valid Renderable.mesh values)
     uint flags;          // bit 0: meshlet cone culling, bit 1: meshlet frustum culling, bit 2: instance frustum culling,
                          // bit 3: task/mesh statistics (contended atomics: tests and diagnostics)
     uint draw_capacity;
     uint cull_row;       // ids per row of the 2D cull dispatch
     float lod_scale;     // projected radius in pixels = radius * lod_scale / distance
     float lod_px;        // level l + 1 is used below lod_px / 2^l pixels (0: no LOD)
-};
-
-public struct MeshInfo
-{
-    float4 sphere;       // local bounding sphere
-    uint meshlet_offset;
-    uint meshlet_count;  // <= 32
-    uint lod_first;      // mesh-table entry of the next coarser level
-    uint lod_count;      // number of coarser levels
-};
-
-public struct Meshlet
-{
-    float4 sphere;       // local bounding sphere
-    float4 cone;         // xyz = axis, w = cutoff (cos of the cone half angle widened by 90°); w >= 1: no cone
-    uint vertex_offset;  // into meshlet_vertices
-    uint triangle_offset;// into meshlet_triangles (one u32 per triangle: 3 x u8 local indices)
-    uint vertex_count;
-    uint triangle_count;
-};
-
-public struct Vertex
-{
-    float3 pos;
-    float3 normal;
+    // index blocks of the mesh asset types in the mirror (Asset<T>)
+    uint mesh_ix;
+    uint vertex_ix;
+    uint meshlet_ix;
+    uint meshlet_vertex_ix;
+    uint meshlet_triangle_ix;
+    uint group_ix;
+    uint material_ix;
 };
 
 public struct Draw
@@ -62,27 +46,32 @@ public struct Draw
     uint mesh;
     float4 rot;
     float3 scale;
-    uint color;          // rgba8 unorm
+    uint color;          // rgba8 unorm (instance color times the material's base color)
+    uint group;          // meshlet group of the mesh
 };
 
 // indirect[0..3]: task-group grid (x, y, z) written by finalizeMain; [3..7] stats: task groups
 // run, meshlets in, meshlets drawn, triangles drawn; [7]: draws appended by the cull
 [[vk::binding(0, 0)]] StructuredBuffer<uint> fab;
 [[vk::binding(1, 0)]] StructuredBuffer<View> view;
-[[vk::binding(2, 0)]] StructuredBuffer<MeshInfo> meshes;
-[[vk::binding(3, 0)]] StructuredBuffer<Meshlet> meshlets;
-[[vk::binding(4, 0)]] StructuredBuffer<uint> meshlet_vertices;
-[[vk::binding(5, 0)]] StructuredBuffer<uint> meshlet_triangles;
-[[vk::binding(6, 0)]] StructuredBuffer<Vertex> vertices;
-[[vk::binding(7, 0)]] RWStructuredBuffer<Draw> draws;
-[[vk::binding(8, 0)]] RWStructuredBuffer<uint> indirect;
-[[vk::binding(9, 0)]] RWStructuredBuffer<uint> probe_out;
+[[vk::binding(2, 0)]] RWStructuredBuffer<Draw> draws;
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint> indirect;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> probe_out;
+
+Asset<Mesh> meshes(View v) { return Asset<Mesh>(fab, v.shift, v.mesh_ix); }
+Asset<MeshVertex> vertices(View v) { return Asset<MeshVertex>(fab, v.shift, v.vertex_ix); }
+Asset<Meshlet> meshlets(View v) { return Asset<Meshlet>(fab, v.shift, v.meshlet_ix); }
+Asset<MeshletVertex> meshlet_vertices(View v) { return Asset<MeshletVertex>(fab, v.shift, v.meshlet_vertex_ix); }
+Asset<MeshletTriangle> meshlet_triangles(View v) { return Asset<MeshletTriangle>(fab, v.shift, v.meshlet_triangle_ix); }
+Asset<MeshGroup> groups(View v) { return Asset<MeshGroup>(fab, v.shift, v.group_ix); }
+Asset<Material> materials(View v) { return Asset<Material>(fab, v.shift, v.material_ix); }
 
 static const uint STAT_VISIBLE = 3u;
 static const uint STAT_MESHLETS_IN = 4u;
 static const uint STAT_MESHLETS_OUT = 5u;
 static const uint STAT_TRIANGLES = 6u;
 static const uint DRAW_COUNT = 7u;
+static const uint DRAWS_WANTED = 8u; // draws the cull appended before clamping (the CPU grows the buffer)
 // task workgroups per grid row: devices wrap the X count at 2^16 whatever they report
 static const uint TASK_ROW = 65535u;
 
@@ -118,14 +107,17 @@ float4 unpack_rgba8(uint c)
 }
 
 // ---- instance cull -----------------------------------------------------------------------------
-// The test of one id; false if it is not drawn.
-bool cull_one(View v, uint id, out Draw d)
+// The instance test of one id: false if nothing of it is drawn; else the draw template (group 0)
+// and its mesh record.
+bool cull_one(View v, uint id, out Draw d, out Mesh m)
 {
     d.pos = float3(0.0);
     d.mesh = 0u;
     d.rot = float4(0.0);
     d.scale = float3(0.0);
     d.color = 0u;
+    d.group = 0u;
+    m = Mesh.zero();
     if (id >= v.id_end)
         return false;
     uint bw, slot;
@@ -137,7 +129,7 @@ bool cull_one(View v, uint id, out Draw d)
     if (!fab_locate(fab, v.shift, v.transform_l1, id, bw, slot))
         return false;
     Transform t = Transform.load(fab, bw, slot);
-    MeshInfo m = meshes[r.mesh];
+    m = meshes(v).get(r.mesh, 0u);
     float3 c = t.pos + qrot(t.rot, m.sphere.xyz * t.scale);
     float rad = m.sphere.w * max3(abs(t.scale));
     if ((v.flags & 4u) != 0u && !sphere_visible(v, c, rad))
@@ -146,17 +138,33 @@ bool cull_one(View v, uint id, out Draw d)
     uint mesh = r.mesh;
     float px = rad * v.lod_scale / max(length(c - v.camera.xyz), 1e-4);
     float limit = v.lod_px;
-    for (uint l = 0u; l < m.lod_count && px < limit; ++l)
+    uint lods = m.lod_count;
+    uint first = m.lod_first;
+    for (uint l = 0u; l < lods && px < limit; ++l)
     {
-        mesh = m.lod_first + l;
+        mesh = first + l;
         limit *= 0.5;
     }
+    if (mesh != r.mesh)
+        m = meshes(v).get(mesh, 0u);
+    float4 base = float4(1.0);
+    if (m.material != 0xFFFFFFFFu)
+        base = materials(v).get(m.material, 0u).base_color;
     d.pos = t.pos;
     d.mesh = mesh;
     d.rot = t.rot;
     d.scale = t.scale;
-    d.color = pack_rgba8(r.color);
+    d.color = pack_rgba8(r.color * base);
     return true;
+}
+
+// Group k of the draw's mesh is visible (instance frustum culling also culls groups).
+bool group_visible(View v, Draw d, Mesh m, uint k)
+{
+    if ((v.flags & 4u) == 0u || m.group_count <= 1u)
+        return true;
+    MeshGroup g = groups(v).get(m.groups, k);
+    return sphere_visible(v, d.pos + qrot(d.rot, g.sphere.xyz * d.scale), g.sphere.w * max3(abs(d.scale)));
 }
 
 [shader("compute")]
@@ -165,18 +173,34 @@ void cullMain(uint3 dtid : SV_DispatchThreadID)
 {
     View v = view[0];
     Draw d;
-    bool keep = cull_one(v, dtid.y * v.cull_row + dtid.x, d);
+    Mesh m;
+    bool keep = cull_one(v, dtid.y * v.cull_row + dtid.x, d, m);
+    uint count = 0u;
+    if (keep)
+    {
+        for (uint k = 0u; k < m.group_count; ++k)
+            count += group_visible(v, d, m, k) ? 1u : 0u;
+    }
     // one append per wave, not per instance (a single hot counter serializes the atomics)
-    uint n = WaveActiveCountBits(keep);
-    if (n == 0u)
+    uint total = WaveActiveSum(count);
+    if (total == 0u)
         return;
     uint base = 0u;
     if (WaveIsFirstLane())
-        InterlockedAdd(indirect[DRAW_COUNT], n, base);
+        InterlockedAdd(indirect[DRAW_COUNT], total, base);
     base = WaveReadLaneFirst(base);
-    uint i = base + WavePrefixCountBits(keep);
-    if (keep && i < v.draw_capacity) // over the dispatch limit: finalizeMain clamps the count
-        draws[i] = d;
+    uint i = base + WavePrefixSum(count);
+    if (count == 0u)
+        return;
+    for (uint k = 0u; k < m.group_count; ++k)
+    {
+        if (!group_visible(v, d, m, k))
+            continue;
+        d.group = k;
+        if (i < v.draw_capacity) // over the capacity: finalizeMain clamps the count
+            draws[i] = d;
+        i += 1u;
+    }
 }
 
 // ---- task grid: draws -> (x, y) task workgroups of TASK_DRAWS draws each ------------------------
@@ -184,6 +208,7 @@ void cullMain(uint3 dtid : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void finalizeMain()
 {
+    indirect[DRAWS_WANTED] = indirect[DRAW_COUNT];
     uint n = min(indirect[DRAW_COUNT], view[0].draw_capacity);
     indirect[DRAW_COUNT] = n;
     uint groups = (n + TASK_DRAWS - 1u) / TASK_DRAWS;
@@ -231,9 +256,9 @@ void probeMain(uint3 dtid : SV_DispatchThreadID)
 }
 
 // ---- task: meshlet culling ---------------------------------------------------------------------
-// One workgroup per TASK_DRAWS draws, one thread per draw: each thread culls its draw's meshlets
-// (<= 32) and appends the survivors as (draw in group << 27 | meshlet) to the payload. Few,
-// well-filled task workgroups instead of one per instance.
+// One workgroup per TASK_DRAWS draws, one thread per draw: each thread culls its draw's group of
+// meshlets (<= 32) and appends the survivors as (draw in workgroup << 27 | meshlet of the mesh)
+// to the payload. Few, well-filled task workgroups instead of one per instance.
 static const uint TASK_DRAWS = 32u;
 
 struct Payload
@@ -264,14 +289,16 @@ void taskMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID)
     if (valid)
     {
         Draw d = draws[di];
-        MeshInfo m = meshes[d.mesh];
-        count = m.meshlet_count;
+        Mesh m = meshes(v).get(d.mesh, 0u);
+        MeshGroup g = groups(v).get(m.groups, d.group);
+        count = g.count;
         float s = max3(abs(d.scale));
         bool uniform_scale = abs(d.scale.x - d.scale.y) + abs(d.scale.y - d.scale.z) < 1e-3 * s;
+        Asset<Meshlet> mls = meshlets(v);
         for (uint k = 0u; k < count; ++k)
         {
-            uint mi = m.meshlet_offset + k;
-            Meshlet ml = meshlets[mi];
+            uint mi = g.first + k;
+            Meshlet ml = mls.get(m.meshlets, mi);
             float3 c = d.pos + qrot(d.rot, ml.sphere.xyz * d.scale);
             float r = ml.sphere.w * s;
             bool keep = (v.flags & 2u) == 0u || sphere_visible(v, c, r);
@@ -315,6 +342,7 @@ struct VOut
     float4 pos : SV_Position;
     float3 normal : NORMAL;
     float4 color : COLOR;
+    float2 uv : TEXCOORD0;
 };
 
 [shader("mesh")]
@@ -323,24 +351,27 @@ struct VOut
 void meshMain(uint tid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Payload p, OutputVertices<VOut, 64> verts, OutputIndices<uint3, 124> tris)
 {
     uint item = p.items[gid.x];
-    Meshlet ml = meshlets[item & 0x7FFFFFFu];
     Draw d = draws[p.base + (item >> 27)];
     View v = view[0];
+    Mesh m = meshes(v).get(d.mesh, 0u);
+    Meshlet ml = meshlets(v).get(m.meshlets, item & 0x7FFFFFFu);
     SetMeshOutputCounts(ml.vertex_count, ml.triangle_count);
     if (tid < ml.vertex_count)
     {
-        Vertex x = vertices[meshlet_vertices[ml.vertex_offset + tid]];
+        MeshVertex x = vertices(v).get(m.vertices, meshlet_vertices(v).get(m.meshlet_vertices, ml.vertex_offset + tid).v);
         float3 w = d.pos + qrot(d.rot, x.pos * d.scale);
         float4 wp = float4(w, 1.0);
         VOut o;
         o.pos = float4(dot(v.vp[0], wp), dot(v.vp[1], wp), dot(v.vp[2], wp), dot(v.vp[3], wp));
         o.normal = qrot(d.rot, x.normal / d.scale);
         o.color = unpack_rgba8(d.color);
+        o.uv = x.uv;
         verts[tid] = o;
     }
+    Asset<MeshletTriangle> mt = meshlet_triangles(v);
     for (uint t = tid; t < ml.triangle_count; t += 64u)
     {
-        uint e = meshlet_triangles[ml.triangle_offset + t];
+        uint e = mt.get(m.meshlet_triangles, ml.triangle_offset + t).t;
         tris[t] = uint3(e & 0xFFu, (e >> 8) & 0xFFu, (e >> 16) & 0xFFu);
     }
     if (tid == 0u && (v.flags & 8u) != 0u)

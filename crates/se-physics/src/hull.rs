@@ -9,18 +9,19 @@
 pub const MAX_HULL_POINTS: usize = 64;
 
 /// Every hull built in this process, by id: its points (A0: jobs read them from a `HullPoint` asset
-/// blob with the same id; `sync_hulls` uploads the ones an executor does not have yet).
+/// blob with the same id; `sync_hulls` uploads the ones a fabric does not have yet).
 static REGISTRY: std::sync::Mutex<Vec<Vec<[f32; 3]>>> = std::sync::Mutex::new(Vec::new());
 
-/// Uploads the points of every hull built so far that `ex` does not have yet, so blob ids equal
-/// hull ids. Call it after building hulls and before the frames that simulate them
-/// (`configure` calls it too).
-pub fn sync_hulls(ex: &mut se_exec::Executor) -> Result<(), String> {
-    let ty = ex.asset_type("HullPoint").ok_or("the physics module's HullPoint asset type is missing")?;
-    let have = ex.assets(ty).map_or(0, |s| s.len());
+/// Uploads into the fabric the points of every hull built so far that it does not have yet, so
+/// blob ids equal hull ids (`Fields::write` calls it for hull bodies).
+pub fn sync_hulls(f: &mut se_fabric::Fabric) -> Result<(), String> {
+    let s = f.schema();
+    let ty = s.find_component("HullPoint").filter(|&c| s.is_asset(c)).ok_or("the physics module's HullPoint asset type is missing")?;
+    let have = f.asset_count(ty) as usize;
     let all = REGISTRY.lock().unwrap();
     for pts in &all[have.min(all.len())..] {
-        ex.add_asset_of("HullPoint", pts).map_err(|e| e.to_string())?;
+        let bytes = unsafe { std::slice::from_raw_parts(pts.as_ptr() as *const u8, pts.len() * 12) };
+        f.add_asset(ty, bytes).map_err(|e| format!("{e:?}"))?;
     }
     Ok(())
 }

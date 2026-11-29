@@ -348,6 +348,19 @@ impl<'a> Schema<'a> {
     pub fn is_type_only(&self, c: u32) -> bool {
         self.component(c).flags & (COMP_COMMAND | COMP_ASSET) != 0
     }
+    /// C layout (`-fvk-use-c-layout`) of component `c`'s struct: fields aligned to their scalar
+    /// size, the stride to the largest. The element size of asset blobs and command records.
+    pub fn c_stride(&self, c: u32) -> usize {
+        let cd = self.component(c);
+        let (mut off, mut align) = (0usize, 1usize);
+        for i in 0..cd.field_count as u32 {
+            let f = self.component_field(c, i);
+            let a = Scalar::from_u8(f.scalar).map_or(1, |s| s.size());
+            off = off.next_multiple_of(a) + f.size as usize;
+            align = align.max(a);
+        }
+        off.next_multiple_of(align).max(1)
+    }
     /// Key field index of a keyed command type.
     pub fn command_key(&self, c: u32) -> Option<u32> {
         let k = (self.component(c).flags >> 8) & 0xFF;

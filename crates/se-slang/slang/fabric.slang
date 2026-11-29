@@ -132,6 +132,10 @@ public interface IComponent
     static void store(RWStructuredBuffer<uint> w, uint at, This v);
     // writes slot `slot` of the data block starting at word `bw`, column by column (RWLookup)
     static void store_slot(RWStructuredBuffer<uint> w, uint bw, uint slot, This v);
+    // reads the struct in C layout at byte `b` of the block starting at word `bw` (asset blobs)
+    static This load_c(StructuredBuffer<uint> w, uint bw, uint b);
+    // the C-layout size in bytes (asset element stride)
+    static uint stride();
 }
 
 // Column offset (bytes) of field `field` in the block starting at word `bw`, through a
@@ -680,32 +684,38 @@ public uint fab_cell_lower_bound(StructuredBuffer<uint4> cells, uint n, uint64_t
 }
 
 // ---- asset blobs (spec 09 §4.4, A0) ---------------------------------------------------------------
-// Asset<T>: read-only blobs of an asset type T (schema `assets`), uploaded by the host and shared
-// by every job; addressed by id (dense per type, in upload order). Reads never leave the store:
-// an unknown id has no elements, element indices are clamped, and an empty blob reads as zero.
-public struct Asset<T>
+// Asset<T>: read-only blobs of an asset type T (schema `assets`), stored in the fabric (index
+// block per type, blobs in slabs or blocks of their own) and read through the arena words, on the
+// CPU and from the GPU mirror alike. Addressed by id (dense per type, in upload order). Reads never
+// leave the store: an unknown id has no elements and reads zero, element indices are clamped.
+// Index block: header word 8 = blob count; entries at word 16 + 4 id = (block, byte offset,
+// elements, flags).
+public struct Asset<T : IComponent>
 {
-    StructuredBuffer<T> data;     // element 0 is a zero sentinel; blobs follow
-    StructuredBuffer<uint2> index; // per id (first element, count); index[n] = (0, 0)
-    uint n;
+    StructuredBuffer<uint> w;
+    uint shift;
+    uint ix; // first word of the index block, 0: no blobs yet
 
-    public __init(StructuredBuffer<T> elements, StructuredBuffer<uint2> blobs, uint blob_count)
+    public __init(StructuredBuffer<uint> words, uint block_shift, uint index_block)
     {
-        data = elements;
-        index = blobs;
-        n = blob_count;
+        w = words;
+        shift = block_shift;
+        ix = index_block << block_shift;
     }
 
     // number of blobs of this type
-    public uint assets() { return n; }
-    public bool has(uint id) { return id < n; }
+    public uint assets() { return ix == 0u ? 0u : w[ix + 8u]; }
+    public bool has(uint id) { return id < assets(); }
     // elements of blob `id` (0 if it does not exist)
-    public uint count(uint id) { return index[min(id, n)].y; }
-    // element k of blob `id`, clamped to its last element
+    public uint count(uint id) { return id < assets() ? w[ix + 16u + 4u * id + 2u] : 0u; }
+    // element k of blob `id`, clamped to its last element (zero for an empty or unknown blob)
     public T get(uint id, uint k)
     {
-        uint2 e = index[min(id, n)];
-        return data[e.x + min(k, max(e.y, 1u) - 1u)];
+        uint n = count(id);
+        if (n == 0u)
+            return T.zero();
+        uint e = ix + 16u + 4u * id;
+        return T.load_c(w, w[e] << shift, w[e + 1u] + min(k, n - 1u) * T.stride());
     }
 };
 

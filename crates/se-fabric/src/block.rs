@@ -30,6 +30,8 @@ pub enum Kind {
     Command = 6,
     Scratch = 7,
     Pool = 8,
+    /// Asset blobs (A0, spec 09 §4.4): slabs of small blobs, or one large blob.
+    Asset = 9,
 }
 
 impl Kind {
@@ -44,6 +46,7 @@ impl Kind {
             6 => Kind::Command,
             7 => Kind::Scratch,
             8 => Kind::Pool,
+            9 => Kind::Asset,
             _ => return None,
         })
     }

@@ -196,6 +196,18 @@ These build on the meshlet data and the mesh-shader pipeline. They are not part 
 - Asset handles are `InstanceRef`s to asset instances, so components refer to meshes and materials like to any other instance.
 - Streaming and residency (LOD streaming, texture mips) come later.
 
+### 7.1 Implemented: fabric assets and import (M8b, first part)
+
+**Storage.** Meshes, materials and models are fabric asset blobs (A0, spec 09 §4.6) of the render module's asset types (`crates/se-render/render/schema/assets.ron`; projects add `modules: ["<path>/render"]`). A mesh is a `Mesh` record (one element) naming its data blobs: `MeshVertex` (position, normal, UV, tangent; 48 bytes), `Meshlet`, `MeshletVertex`, `MeshletTriangle` and `MeshGroup`, plus its material and LOD chain. `Renderable.mesh` is the `Mesh` id: an asset id rather than the `InstanceRef` planned above (ids are dense per type, and the GPU reads them without a page walk). `Material` holds base color, emissive, metallic, roughness, flags (double sided, alpha blend or mask) and `TextureSource` ids (UTF-8 paths as the file names them, `*k` for embedded images). `Model`, `ModelNode` (local matrix, parent, meshes) and `ModelMesh` keep an imported file's node hierarchy. All of it lives in arena blocks: snapshots, reloads and the GPU mirror carry it, so meshes stored while running are drawn after the next mirror sync. Host API (`se_render`): `store_meshes`, `store_mesh`, `store_material`, `store_texture_source`, `mesh_record`, `AssetTypes`.
+
+**Draw path.** `render.slang` reads every mesh blob through `Asset<T>` from the mirror (the geometry buffers of M8a are gone). Meshes are split into **meshlet groups** of up to 32 consecutive meshlets with a bounding sphere: the cull tests the instance, then each group, and appends one draw per visible group (one atomic per wave), so a mesh may have any number of meshlets (M8a: 32). The task stage culls a draw's group meshlet by meshlet as before. The draw buffer grows from the count the cull wanted (read back with the stats; a frame that overflows drops draws, the next has room). `GpuStats::dispatched` counts draws (visible groups). The instance color is multiplied by the material's base color; UVs reach the fragment stage, which does not sample textures yet.
+
+**Import** (`crates/se-import`): Assimp 6.0.6 built from source (`tools/build-assimp.ps1`: static, /MD, importers glTF, FBX, OBJ, Collada, PLY, STL, no exporters) behind a small C shim (`shim/se_assimp.cpp`, compiled by `build.rs` through `tools/build-assimp-shim.ps1`). `Scene::load` triangulates, generates smooth normals where missing, computes tangents, joins identical vertices in cache-friendly order and drops points and lines; meshes, materials and the node hierarchy come out as Rust values. `store` writes texture sources, materials, meshes (meshlets and groups built on import) and the model into the fabric; `import` does both; `spawn_model(fabric, model, pattern, placement)` spawns one instance per node mesh at its world transform (decomposed into translation, rotation and scale).
+
+**Tests**: `se-fabric/tests/assets.rs` (the store), `se-render` GPU tests on fabric meshes (unchanged results), `se-import/tests/import.rs`: a glTF with a node hierarchy and a textured material is loaded, stored, survives a snapshot and is spawned at the right transforms; a 32k-triangle OBJ grid (over 200 meshlets) renders with one draw per meshlet group, every triangle drawn, in its material's color, validation clean.
+
+**Not yet**: texture decoding, upload and sampling (bindless images); skin weights (with A2); meshoptimizer meshlets (Q17); streaming; a background import thread.
+
 ## 8. Host responsibilities (`se-render` crate)
 
 | Item | Approach |
@@ -250,8 +262,8 @@ A static scene uploads nothing; spinning 100k of 1M instances uploads their rota
 3. **Task** (32 draws per workgroup, one thread per draw): per meshlet frustum and normal-cone culling, survivors as `draw << 27 | meshlet` in the payload. One workgroup per instance was 15× slower (26 ms vs 1.7 ms for 400k instances).
 4. **Mesh** (one workgroup per meshlet, one thread per vertex) and a Lambert fragment shader. Reverse-Z with an infinite far plane, D32.
 
-**Geometry.** Procedural cube, UV sphere (with LOD chain), plane; greedy meshlets (≤ 64 vertices, ≤ 124 triangles, ≤ 32 meshlets per mesh) with bounding spheres and normal cones in the meshoptimizer convention.
+**Geometry.** Procedural cube, UV sphere (with LOD chain), plane; greedy meshlets (≤ 64 vertices, ≤ 124 triangles, ≤ 32 meshlets per mesh) with bounding spheres and normal cones in the meshoptimizer convention. Since §7.1 meshes are fabric assets, drawn by meshlet groups without the 32-meshlet limit.
 
 **Diagnostics.** GPU time per frame (timestamps), draw count always; task/mesh counters (meshlets in/out, triangles) with `Renderer::stats` (they cost contended atomics). `Renderer::probe` reads every instance back through the GPU loaders (parity tests). The R0 spike's capture path: `capture_next` / `take_capture`.
 
-**Deferred to M8b:** user `[GpuJob]` codegen, the render graph (R3) and render config in RON, shader and pass hot reload, `gpu: Gpu` components, materials and textures, asset import, async transfer queue and staging ring (uploads are direct writes into BAR memory), occlusion culling. RenderDoc labels.
+**Deferred to M8b:** user `[GpuJob]` codegen, the render graph (R3) and render config in RON, shader and pass hot reload, `gpu: Gpu` components, textures (materials and asset import: §7.1), async transfer queue and staging ring (uploads are direct writes into BAR memory), occlusion culling. RenderDoc labels.

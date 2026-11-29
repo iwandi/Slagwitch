@@ -202,9 +202,8 @@ fn hulls_beyond_32_points_share_one_blob() {
     let blob: u32 = f.read(ids[0], field).unwrap();
     assert!(ids.iter().all(|&id| f.read::<u32>(id, field).unwrap() == blob), "bodies of one shape share its blob");
     let mut rt = runtime(&m, f, 4);
-    let ex = rt.executor();
-    let store = ex.assets(ex.asset_type("HullPoint").unwrap()).unwrap();
-    assert_eq!(store.get(blob).unwrap().len(), 64 * 12, "the blob holds all 64 points");
+    let ty = rt.asset_type("HullPoint").unwrap();
+    assert_eq!(rt.fabric().asset(ty, blob).unwrap().len(), 64 * 12, "the blob holds all 64 points (stored in the fabric)");
     let mut closest = f32::MAX;
     for _ in 0..240 {
         rt.run_frame(DT).unwrap();

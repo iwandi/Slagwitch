@@ -1,0 +1,69 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Render module (spec 07 §7): mesh and material assets, stored in the fabric (asset blobs, A0)
+// and read by the GPU from the fabric mirror. Projects add it with `modules: ["<path>/render"]`
+// in engine.ron. `Renderable.mesh` is a `Mesh` blob id; a mesh's other blobs are named by id.
+Schema(
+    assets: {
+        // one element per mesh: its bounding sphere and the ids of its data blobs
+        "Mesh": (fields: [
+            (name: "sphere", ty: F32x4),            // local bounding sphere
+            (name: "vertices", ty: U32),            // MeshVertex blob
+            (name: "meshlets", ty: U32),            // Meshlet blob
+            (name: "meshlet_vertices", ty: U32),    // MeshletVertex blob
+            (name: "meshlet_triangles", ty: U32),   // MeshletTriangle blob
+            (name: "groups", ty: U32),              // MeshGroup blob: up to 32 meshlets each, one draw per group
+            (name: "group_count", ty: U32),
+            (name: "meshlet_count", ty: U32),
+            (name: "lod_first", ty: U32),           // Mesh id of the next coarser level
+            (name: "lod_count", ty: U32),           // coarser levels (ids lod_first ..)
+            (name: "material", ty: U32),            // Material id (u32::MAX: none)
+        ]),
+        "MeshVertex": (fields: [
+            (name: "pos", ty: F32x3),
+            (name: "normal", ty: F32x3),
+            (name: "uv", ty: F32x2),
+            (name: "tangent", ty: F32x4),           // xyz, w = bitangent sign
+        ]),
+        // <= 64 vertices, <= 124 triangles; offsets into the mesh's MeshletVertex / MeshletTriangle blobs
+        "Meshlet": (fields: [
+            (name: "sphere", ty: F32x4),
+            (name: "cone", ty: F32x4),              // xyz = axis, w = cutoff; w >= 1: no cone
+            (name: "vertex_offset", ty: U32),
+            (name: "triangle_offset", ty: U32),
+            (name: "vertex_count", ty: U32),
+            (name: "triangle_count", ty: U32),
+        ]),
+        "MeshletVertex": (fields: [ (name: "v", ty: U32) ]),     // index into the mesh's vertices
+        "MeshletTriangle": (fields: [ (name: "t", ty: U32) ]),   // 3 x u8 local indices
+        "MeshGroup": (fields: [
+            (name: "sphere", ty: F32x4),            // bounds of its meshlets
+            (name: "first", ty: U32),               // meshlets first .. first + count of the mesh
+            (name: "count", ty: U32),
+        ]),
+        "Material": (fields: [
+            (name: "base_color", ty: F32x4),
+            (name: "emissive", ty: F32x3),
+            (name: "metallic", ty: F32),
+            (name: "roughness", ty: F32),
+            (name: "base_color_texture", ty: U32),  // TextureSource id (u32::MAX: none)
+            (name: "normal_texture", ty: U32),
+            (name: "flags", ty: U32),               // 1: double sided, 2: alpha blend, 4: alpha mask
+        ]),
+        // where a texture comes from (UTF-8 path relative to the imported file, or "*k" for the
+        // k-th embedded image); decoding and sampling come with textures in the renderer
+        "TextureSource": (fields: [ (name: "byte", ty: U8) ]),
+        // an imported model (se-import): its node hierarchy, parents first, and the meshes of
+        // each node; `se_import::spawn_model` turns it into instances
+        "Model": (fields: [
+            (name: "nodes", ty: U32),               // ModelNode blob
+            (name: "meshes", ty: U32),              // ModelMesh blob
+        ]),
+        "ModelNode": (fields: [
+            (name: "local", ty: F32x4x4),           // row-major, relative to the parent
+            (name: "parent", ty: U32),              // u32::MAX: a root
+            (name: "first_mesh", ty: U32),          // ModelMesh entries first_mesh .. + mesh_count
+            (name: "mesh_count", ty: U32),
+        ]),
+        "ModelMesh": (fields: [ (name: "mesh", ty: U32) ]),     // a Mesh id
+    },
+)

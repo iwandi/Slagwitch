@@ -249,7 +249,9 @@ fn main() {
     ];
     let mut meshes = meshes.to_vec();
     meshes.extend(rocks().iter().map(|h| Mesh::convex(&h.points, &h.triangles)));
-    let mut ren = Renderer::new(target, rt.fabric(), &meshes, &cfg).unwrap_or_else(|e| panic!("{e}"));
+    // the mesh table: Mesh assets 0.. in the fabric (spec 07 §7)
+    se_render::store_meshes(rt.fabric_mut(), &meshes, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let mut ren = Renderer::new(target, rt.fabric(), &cfg).unwrap_or_else(|e| panic!("{e}"));
     let relax = rt.executor().job_id("relax").unwrap();
 
     let start = Instant::now();

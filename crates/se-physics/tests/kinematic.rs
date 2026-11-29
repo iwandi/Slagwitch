@@ -69,13 +69,13 @@ fn scene(f: &mut Fabric, pos: [f32; 3], half: [f32; 3]) -> u32 {
 
 /// Plays a position clip on the platform's animator (on the game clock, clamped).
 fn play(rt: &mut Runtime, id: u32, keys: &[(f32, [f32; 3])], speed: f32) {
-    let clip = rt.executor_mut().add_clip("Transform.pos", keys).unwrap();
+    let clip = rt.add_clip("Transform.pos", keys).unwrap();
     set(rt, id, "Animator_Transform_pos.clip", clip);
     set(rt, id, "Animator_Transform_pos.wrap", CLAMP);
     set(rt, id, "Animator_Transform_pos.speed", speed);
     // the rotation channel holds the current orientation
     let rot: [f32; 4] = get(rt, id, "Transform.rot");
-    let still = rt.executor_mut().add_clip("Transform.rot", &[(0.0f32, rot)]).unwrap();
+    let still = rt.add_clip("Transform.rot", &[(0.0f32, rot)]).unwrap();
     set(rt, id, "Animator_Transform_rot.clip", still);
 }
 
@@ -139,7 +139,7 @@ fn a_kinematic_turntable_follows_its_rotation() {
     let mut rt = runtime(&m, f);
     play(&mut rt, table, &[(0.0, [0.0, 0.5, 0.0])], 1.0);
     let h = std::f32::consts::FRAC_1_SQRT_2;
-    let turn = rt.executor_mut().add_clip("Transform.rot", &[(0.0f32, [0.0f32, 0.0, 0.0, 1.0]), (1.0, [0.0, h, 0.0, h])]).unwrap();
+    let turn = rt.add_clip("Transform.rot", &[(0.0f32, [0.0f32, 0.0, 0.0, 1.0]), (1.0, [0.0, h, 0.0, h])]).unwrap();
     set(&mut rt, table, "Animator_Transform_rot.clip", turn);
     set(&mut rt, table, "Animator_Transform_rot.wrap", CLAMP);
     for k in 1..=64 {
@@ -167,7 +167,7 @@ fn a_kinematic_body_stops_when_its_track_ends() {
     let mut rt = runtime(&m, f);
     play(&mut rt, body, &[(0.0, [0.0, 2.0, 0.0])], 0.0);
     set(&mut rt, body, "Animator_Transform_pos.clip", u32::MAX); // no animator clip: tracks only
-    let clip = rt.executor_mut().add_clip("Transform.pos", &[(0.0f32, [0.0f32, 2.0, 0.0]), (1.0, [3.0, 2.0, 0.0])]).unwrap();
+    let clip = rt.add_clip("Transform.pos", &[(0.0f32, [0.0f32, 2.0, 0.0]), (1.0, [3.0, 2.0, 0.0])]).unwrap();
     let t = {
         let f = rt.fabric_mut();
         let p = f.schema().find_pattern("track").unwrap();

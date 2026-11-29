@@ -150,6 +150,7 @@ pub fn schema_module(schema: &Schema) -> Result<String, String> {
         }
         writeln!(out, "public struct {name} : IComponent\n{{").unwrap();
         let mut load = String::new();
+        let mut load_c = String::new();
         let mut store = String::new();
         let mut store_slot = String::new();
         let layout = CommandLayout::of(schema, c);
@@ -177,6 +178,7 @@ pub fn schema_module(schema: &Schema) -> Result<String, String> {
                 };
                 writeln!(load, "        {lhs} = {ld}(w, bw, b + {}u);", l * ss).unwrap();
                 writeln!(store, "        {}(w, at, {}u, {lhs});", store_name(s), layout.fields[i as usize].1 + l * ss).unwrap();
+                writeln!(load_c, "        {lhs} = {ld}(w, bw, b + {}u);", layout.fields[i as usize].1 + l * ss).unwrap();
                 writeln!(store_slot, "        {}(w, bw, b + {}u, {lhs});", store_name(s), l * ss).unwrap();
             }
         }
@@ -188,6 +190,16 @@ pub fn schema_module(schema: &Schema) -> Result<String, String> {
         writeln!(out, "    public static {name} zero()\n    {{\n        {name} v = {{}};\n        return v;\n    }}").unwrap();
         writeln!(out, "    public static uint id() {{ return {c}u; }}").unwrap();
         writeln!(out, "    public static uint words() {{ return {}u; }}", layout.stride.div_ceil(4)).unwrap();
+        writeln!(out, "    public static uint stride() {{ return {}u; }}", layout.stride).unwrap();
+        writeln!(
+            out,
+            "    public static {name} load_c(StructuredBuffer<uint> w, uint bw, uint b)
+    {{
+        {name} v;
+{load_c}        return v;
+    }}"
+        )
+        .unwrap();
         writeln!(out, "    public static void store(RWStructuredBuffer<uint> w, uint at, {name} v)\n    {{\n{store}    }}").unwrap();
         writeln!(
             out,
@@ -836,7 +848,7 @@ impl Job {
     /// Jobs that need the fabric view (`fw`, `fshift`, `fgen`, `fepoch`): `Lookup<C>`,
     /// `RWLookup<C>` or `[Handle]`.
     pub fn needs_fabric_view(&self) -> bool {
-        !self.lookups.is_empty() || !self.rw_lookups.is_empty() || self.decl.uses_handle()
+        !self.lookups.is_empty() || !self.rw_lookups.is_empty() || self.decl.uses_handle() || !self.assets.is_empty()
     }
 }
 
