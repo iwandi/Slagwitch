@@ -1,6 +1,6 @@
 # 09 — Time and animation
 
-Status: **T0 implemented** (clocks, §3). Animation (§4–§6) is the design for the next blocks.
+Status: **T0, A0 (CPU) and A1 implemented**: clocks (§3), asset blobs and channel animation (§4; implementation notes in §4.6). Skeletal animation (§6) is the next block.
 
 ## 1. Principles
 
@@ -91,6 +91,26 @@ Clips are shared, variable-size data (keys per channel). Jobs cannot read anothe
 - Interpolation per channel: linear (numbers, vectors), rotation (normalized blend, slerp for two keys), step; cubic later.
 - **Events** (a footstep at 0.3 s): sampling detects keys crossed since the last frame and records commands (`CommandBuffer<AnimEvent>`), consumed by gameplay jobs in a later phase.
 
+### 4.6 Implemented (A0 on the CPU, A1)
+
+**Config.** Schema files declare `assets` (struct types never stored in patterns, fabric flag `COMP_ASSET`) and `animation` channels (`"C.f": (interp: Linear | Rotation | Step, events: bool, phase: "animate")`). `Project::expand_animation` (run by `load_project`) generates per channel the command `Anim_C_f { target, value, weight, layer, mode }` keyed by `target`, the clip key asset `AnimKey_C_f { t, v, event }`, the components `Animator_C_f { clip, time, speed = 1, weight = 1, clock = game, wrap }` and `Track_C_f { target, clip, time, speed, weight, clock, wrap, layer, mode }`, and `AnimEvent { target, event, channel, time }` when a channel has events. `Linear` takes F32 scalars, vectors and matrices, `Rotation` F32x4, `Step` any type. The fabric schema (v4) keeps a channel table (`ChannelDef`: field, interpolation, generated type ids, track phase), so the toolchain derives everything from the compiled schema.
+
+**Assets (A0).** `Asset<T>` job parameters read one store per asset type in the executor: elements back to back after a zero sentinel, and per id `(first, count)` plus a terminating `(0, 0)`, so a bad id or index never reads outside the store. The host uploads between frames (`Executor::add_asset`, `add_asset_of::<T>`, `set_asset`); jobs rebind at their next prepare; stores carry over hot swaps by name and layout (`adopt_assets`). Not yet: the GPU mirror, stores in fabric blocks, larger hulls through assets (08 §14).
+
+**Generated Slang** (`schema.slang`, per channel `n = C_f`): `anim_sample_n` (binary search, then the channel's interpolation: lerp, slerp or step), `anim_animator_n` / `anim_track_n` (advance `time` by `dt_of(clock) * speed`, wrap by loop, clamp or ping-pong, sample, events), `anim_blend_n(base, contributions)` (the library resolver) and `CHANNEL_n`. `fabric.slang` holds `Asset<T>`, `Contributions<E>`, the wrap and crossing helpers and quaternion slerp. For every channel whose `Track_n` some pattern stores, the toolchain writes the track sampler job `anim.track.C.f` (in the channel's `phase`) into `anim_tracks.slang` and compiles it with the project.
+
+**Resolvers.** Any `[Job]` with a `Contributions<Anim_n>` parameter. The toolchain expands it into two jobs that call the same function: `<name>` (animator path: hidden parameters bind `Animator_n` read-write, the clip asset, the `Frame` and, with events, `[Handle]` and a `CommandBuffer<AnimEvent>`; one sampled contribution, Direct/Masked like any job) and, if the channel has tracks, `<name>.tracks` (routed contributions, Indexed over the targets, `[After]` the animator path, so tracks layer over an animator's value). **Coverage** is checked at build time: for every pattern with C and every presence of the optional components named by the resolvers' filters, exactly one resolver must match wherever animators (the pattern may hold `Animator_n`) or tracks (the channel has any) reach. Overlaps and gaps are errors naming the pattern and state. Jobs with disjoint filters (one requires what the other excludes) no longer conflict on their own columns in the solver (only through Lookup, RWLookup and `[Changed]`), so a `[With("Body")]` resolver may read `Transform.pos` while the `[Without("Body")]` one writes it.
+
+**Blending** (`anim_blend_n`): layers apply in ascending `layer`. Within a layer, the `ANIM_BLEND` contributions' weighted average replaces the value by their total weight (at most 1), then `ANIM_ADD` contributions add their weighted values (rotations: applied as products of slerp(identity, q, w); blends are hemisphere-aligned and normalized). Step channels take the heaviest contribution once the layer weighs at least 0.5 and ignore additive ones. Inputs come in (target, record) order, so the result is deterministic. An animator contributes its `weight` (0 while its clip has no keys) on layer 0.
+
+**Events**: keys with `event != 0` record `AnimEvent` (keyed by the animated instance; for tracks, their target) when the position moves across them within a frame, forward or backward. Ping-pong crosses inner keys twice per period; one frame's step must stay below one period.
+
+**Host API** (`se_exec::Executor`): `add_clip(path, &[(t, value)])`, `add_clip_events(path, &[(t, value, event)])` (keys ascending, values of the field's size), `channel(path)`.
+
+**Tests**: `se-exec/tests/anim.rs`: a job samples curves from a shared asset, and a replaced blob is seen next frame; a door (world clock), light (game) and UI widget (ui) animate at their clocks' rates, bullet time slows the door only, and pausing `game` stops door and light while the widget goes on; two half-weight tracks average, a base + additive + half-weight override stack, a quarter-weight track converging, tracks over an animator, orphaned tracks counted stale; a kinematic resolver gives bodies (by animator or track, on the game clock) the velocity to reach the target in the world step, so they keep full speed in bullet time; rotation slerp at 45° and stepped sprite frames; event keys crossed in loop and clamp; 3000 crates with two tracks each, 2000 animated bodies and 1000 ping-pong doors with events are bit-identical on 1, 4 and 16 threads; overlapping, missing and mistyped resolvers and assets are build errors. `se-schema/tests/load.rs`: generated types and the channel table; interpolation, field and name-clash errors.
+
+**Not yet**: cubic interpolation; one clip per animator (no clip sets); one `Track_n` per channel (no multi-channel tracks); the 100k-track routing measurement (TQ4); kinematic resolvers for se-physics bodies (the test uses a mock body).
+
 ## 5. Time and physics
 
 **One clock per simulation.** Bodies that touch must step with the same time step, or momentum is not conserved at their contacts. In bullet time every dynamic body runs on `world`; actors that keep normal speed are **kinematic**: characters (the mover reads its own clock), animated bodies (a kinematic resolver), projectiles moved by their own jobs. A separate physics world per clock (its own contact set) is possible later.
@@ -104,8 +124,9 @@ Skeletons are a different scale: tens to hundreds of bones per character. Pose b
 | Block | Content | Exit test |
 |---|---|---|
 | **T0** ✅ | Clocks: hierarchy, scale and pause, phase clocks, the clock table in `Frame`, physics on `world` | Bullet time slows physics while a character keeps full speed; pause skips phases — **done** 2026-11-29 (§3) |
-| A0 | Asset blobs for jobs (CPU, GPU mirror later) | A job samples a curve from a shared asset; hulls beyond 32 points |
-| A1 | Channel animation: channels config, sampler, animators, tracks, resolvers, layers, events | Doors, lights and UI tweens on separate clocks; a blend of two tracks; a kinematic resolver for a body; deterministic on 1–16 threads |
+| A0 ✅ (CPU) | Asset blobs for jobs (CPU, GPU mirror later) | A job samples a curve from a shared asset — **done** 2026-11-29 (§4.6); hulls beyond 32 points still open |
+| A1 ✅ | Channel animation: channels config, sampler, animators, tracks, resolvers, layers, events | Doors, lights and UI tweens on separate clocks; a blend of two tracks; a kinematic resolver for a body; deterministic on 1–16 threads — **done** 2026-11-29 (§4.6) |
+
 | A2 | Skeletal animation and GPU skinning | A walking character mesh |
 | A3 | Bullet-time sample | The world at 0.2 while the player moves, aims and animates at full speed |
 

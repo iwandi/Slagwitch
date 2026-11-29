@@ -60,6 +60,16 @@ fn storage(s: &Schema, p: u16, c: u32) -> Option<String> {
     Some(if e.optional() { format!("optional {kind}") } else { kind })
 }
 
+fn kind_name(s: &Schema, c: u32) -> &'static str {
+    if s.is_command(c) {
+        "command type"
+    } else if s.is_asset(c) {
+        "asset type"
+    } else {
+        "component"
+    }
+}
+
 /// Plans the migration of `old` to the schema `new_schema` compiled from `project`.
 pub fn plan_migration(old: &Fabric, project: &Project, new_schema: &[u8]) -> Result<Migration, Vec<Diagnostic>> {
     let os = old.schema();
@@ -83,11 +93,12 @@ pub fn plan_migration(old: &Fabric, project: &Project, new_schema: &[u8]) -> Res
         }
         let cfg = cfg_of(name);
         let file = cfg.and_then(|c| c.2).or_else(|| cmd_of(name).and_then(|c| c.1));
-        let from = os.find_component(name).filter(|&c| os.is_command(c) == ns.is_command(nc)).or_else(|| {
-            let aliases = cfg.map(|c| c.0.as_slice()).unwrap_or(&[]);
-            aliases.iter().find_map(|a| os.find_component(a).filter(|&c| !used[c as usize] && !os.is_command(c)))
-        });
-        let kind = if ns.is_command(nc) { "command type" } else { "component" };
+        let from =
+            os.find_component(name).filter(|&c| os.is_command(c) == ns.is_command(nc) && os.is_asset(c) == ns.is_asset(nc)).or_else(|| {
+                let aliases = cfg.map(|c| c.0.as_slice()).unwrap_or(&[]);
+                aliases.iter().find_map(|a| os.find_component(a).filter(|&c| !used[c as usize] && !os.is_type_only(c)))
+            });
+        let kind = kind_name(&ns, nc);
         match from {
             None => changes.push(format!("{kind} {name} added")),
             Some(oc) if os.component_name(oc) != name => changes.push(format!("component {} renamed to {name}", os.component_name(oc))),
@@ -163,7 +174,7 @@ pub fn plan_migration(old: &Fabric, project: &Project, new_schema: &[u8]) -> Res
     }
     for oc in 2..os.component_count() {
         if !used[oc as usize] {
-            let kind = if os.is_command(oc) { "command type" } else { "component" };
+            let kind = kind_name(&os, oc);
             changes.push(format!("{kind} {} removed", os.component_name(oc)));
         }
     }

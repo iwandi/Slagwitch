@@ -9,7 +9,7 @@ mod migrate;
 pub use migrate::{Migration, plan_migration};
 
 use config::*;
-use se_fabric::{ArenaConfig, DomainSpec, FieldSpec, PatternSpec, Scalar, SchemaBuilder};
+use se_fabric::{ArenaConfig, ChannelSpec, DomainSpec, FieldSpec, PatternSpec, Scalar, SchemaBuilder};
 use serde::de::DeserializeOwned;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -84,6 +84,12 @@ pub struct Project {
     pub components: Vec<Def<ComponentCfg>>,
     pub commands: Vec<Def<CommandCfg>>,
     pub spatial: Vec<Def<SpatialCfg>>,
+    /// Asset types (A0).
+    pub assets: Vec<Def<AssetCfg>>,
+    /// Animation channels by field path (A1).
+    pub channels: Vec<Def<ChannelCfg>>,
+    /// The channels' generated types were added (`expand_animation`).
+    pub animation_expanded: bool,
     pub patterns: Vec<Def<PatternCfg>>,
     pub pipeline: Pipeline,
     pub pipeline_file: Option<PathBuf>,
@@ -121,6 +127,117 @@ impl Project {
         merge(&mut self.components, "component", s.components, file, errs);
         merge(&mut self.commands, "command", s.commands, file, errs);
         merge(&mut self.spatial, "spatial domain", s.spatial, file, errs);
+        merge(&mut self.assets, "asset type", s.assets, file, errs);
+        merge(&mut self.channels, "animation channel", s.animation, file, errs);
+    }
+    /// Adds the types every animation channel `C.f` generates (spec 09 §4.1), so patterns can
+    /// name them: the contribution command `Anim_C_f`, the clip key asset `AnimKey_C_f`, the
+    /// components `Animator_C_f` and `Track_C_f`, and (with events) the command `AnimEvent`.
+    /// Idempotent; `load_project` calls it.
+    pub fn expand_animation(&mut self, errs: &mut Vec<Diagnostic>) {
+        if self.animation_expanded {
+            return;
+        }
+        self.animation_expanded = true;
+        let f = |name: &str, ty: FieldType, default: Option<f64>| FieldCfg {
+            name: name.into(),
+            ty,
+            default: default.map(DefaultValue::Num),
+            migrate: None,
+        };
+        let taken = |p: &Project, n: &str| {
+            p.components.iter().any(|d| d.name == n) || p.commands.iter().any(|d| d.name == n) || p.assets.iter().any(|d| d.name == n)
+        };
+        let mut events = None;
+        for ch in self.channels.clone() {
+            let file = ch.file.as_deref();
+            let Some((cn, fname)) = ch.name.rsplit_once('.') else {
+                errs.push(Diagnostic::new(file, format!("animation channel \"{}\" must be \"Component.field\"", ch.name)));
+                continue;
+            };
+            let Some(ty) = self
+                .components
+                .iter()
+                .find(|c| c.name == cn)
+                .and_then(|c| c.def.fields.iter().find(|x| x.name == fname))
+                .map(|x| x.ty.clone())
+            else {
+                errs.push(Diagnostic::new(file, format!("animation channel \"{}\": no such component field", ch.name)));
+                continue;
+            };
+            use FieldType::*;
+            let ok = match ch.def.interp {
+                Interp::Linear => matches!(ty, F32 | F32x2 | F32x3 | F32x4 | F32x3x3 | F32x4x4),
+                Interp::Rotation => ty == F32x4,
+                Interp::Step => true,
+            };
+            if !ok {
+                errs.push(Diagnostic::new(
+                    file,
+                    format!(
+                        "animation channel \"{}\": interp {:?} does not apply to {ty:?} (Linear: F32 scalars, vectors, matrices; Rotation: F32x4; Step: any)",
+                        ch.name, ch.def.interp
+                    ),
+                ));
+                continue;
+            }
+            if ch.def.events {
+                events = Some(ch.file.clone());
+            }
+            let n = format!("{cn}_{fname}");
+            let names = [format!("Anim_{n}"), format!("AnimKey_{n}"), format!("Animator_{n}"), format!("Track_{n}")];
+            if let Some(x) = names.iter().find(|x| taken(self, x)) {
+                errs.push(Diagnostic::new(file, format!("animation channel \"{}\": its generated type {x} is already defined", ch.name)));
+                continue;
+            }
+            let player = || {
+                vec![
+                    f("clip", U32, None),
+                    f("time", F32, None),
+                    f("speed", F32, Some(1.0)),
+                    f("weight", F32, Some(1.0)),
+                    f("clock", U32, Some(1.0)), // CLOCK_GAME
+                    f("wrap", U32, None),       // 0 loop, 1 clamp, 2 ping-pong
+                ]
+            };
+            let def = |fields: Vec<FieldCfg>| ComponentCfg { fields, aliases: Vec::new(), split: Split::Component, gpu: Gpu::None };
+            let command = CommandCfg {
+                fields: vec![
+                    f("target", InstanceRef, None),
+                    f("value", ty.clone(), None),
+                    f("weight", F32, Some(1.0)),
+                    f("layer", U32, None),
+                    f("mode", U32, None),
+                ],
+                key: Some("target".into()),
+                lifetime: 1,
+            };
+            self.commands.push(Def { name: names[0].clone(), def: command, file: ch.file.clone() });
+            let keys = AssetCfg { fields: vec![f("t", F32, None), f("v", ty, None), f("event", U32, None)] };
+            self.assets.push(Def { name: names[1].clone(), def: keys, file: ch.file.clone() });
+            self.components.push(Def { name: names[2].clone(), def: def(player()), file: ch.file.clone() });
+            let mut track = vec![f("target", InstanceRef, None)];
+            track.extend(player());
+            track.extend([f("layer", U32, None), f("mode", U32, None)]);
+            self.components.push(Def { name: names[3].clone(), def: def(track), file: ch.file.clone() });
+        }
+        if let Some(file) = events {
+            if taken(self, "AnimEvent") {
+                errs.push(Diagnostic::new(file.as_deref(), "animation events: the type AnimEvent is already defined"));
+            } else {
+                let def = CommandCfg {
+                    fields: vec![
+                        f("target", FieldType::InstanceRef, None),
+                        f("event", FieldType::U32, None),
+                        f("channel", FieldType::U32, None),
+                        f("time", FieldType::F32, None),
+                    ],
+                    key: Some("target".into()),
+                    lifetime: 1,
+                };
+                self.commands.push(Def { name: "AnimEvent".into(), def, file });
+            }
+        }
     }
     pub fn add_patterns(&mut self, p: Patterns, file: Option<&Path>, errs: &mut Vec<Diagnostic>) {
         merge(&mut self.patterns, "pattern", p.0, file, errs);
@@ -174,6 +291,7 @@ pub fn load_project(dir: &Path) -> Result<Project, Vec<Diagnostic>> {
             }
         }
     }
+    p.expand_animation(&mut errs);
     if errs.is_empty() { Ok(p) } else { Err(errs) }
 }
 
@@ -320,6 +438,15 @@ fn field_specs(owner: &str, fields: &[FieldCfg], file: Option<&Path>, errs: &mut
 
 /// Validates the project against what this milestone supports and builds the binary schema.
 pub fn compile(p: &Project) -> Result<Compiled, Vec<Diagnostic>> {
+    if !p.animation_expanded && !p.channels.is_empty() {
+        let mut q = p.clone();
+        let mut errs = Vec::new();
+        q.expand_animation(&mut errs);
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        return compile(&q);
+    }
     let mut errs = Vec::new();
     let mut warns = Vec::new();
     let ef = p.engine_file.as_deref();
@@ -412,6 +539,39 @@ pub fn compile(p: &Project) -> Result<Compiled, Vec<Diagnostic>> {
         let specs = field_specs(&e.name, &e.def.fields, file, &mut errs);
         b = b.command(&e.name, specs, e.def.key.as_deref());
     }
+    // ---- asset types (A0) and animation channels (A1) ------------------------------------------
+    for a in &p.assets {
+        let file = a.file.as_deref();
+        if p.components.iter().any(|c| c.name == a.name) || p.commands.iter().any(|c| c.name == a.name) {
+            errs.push(Diagnostic::new(file, format!("asset type \"{}\" has the name of a component or command", a.name)));
+            continue;
+        }
+        if a.def.fields.is_empty() {
+            errs.push(Diagnostic::new(file, format!("asset type \"{}\" needs at least one field", a.name)));
+            continue;
+        }
+        let specs = field_specs(&a.name, &a.def.fields, file, &mut errs);
+        b = b.asset(&a.name, specs);
+    }
+    for ch in &p.channels {
+        let Some((cn, fname)) = ch.name.rsplit_once('.') else { continue };
+        let n = format!("{cn}_{fname}");
+        b = b.channel(ChannelSpec {
+            field: ch.name.clone(),
+            interp: match ch.def.interp {
+                Interp::Linear => se_fabric::Interp::Linear,
+                Interp::Rotation => se_fabric::Interp::Rotation,
+                Interp::Step => se_fabric::Interp::Step,
+            },
+            events: ch.def.events,
+            phase: ch.def.phase.clone(),
+            command: format!("Anim_{n}"),
+            keys: format!("AnimKey_{n}"),
+            animator: format!("Animator_{n}"),
+            track: format!("Track_{n}"),
+        });
+    }
+
     for d in &p.spatial {
         let file = d.file.as_deref();
         let dims_ok =

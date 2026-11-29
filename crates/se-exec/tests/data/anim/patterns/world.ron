@@ -1,0 +1,14 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    "door": (components: ["Door", "Animator_Door_open"]),
+    "light": (components: ["Light", "Animator_Light_color"]),
+    "widget": (components: ["Widget", "Animator_Widget_pos"]),
+    // moved by tracks, some also by an animator
+    "crate": (components: ["Transform"], optional: ["Animator_Transform_pos"]),
+    // kinematic bodies: by an animator or by tracks
+    "body": (components: ["Transform", "Body"], optional: ["Animator_Transform_pos"]),
+    "track": (components: ["Track_Transform_pos"]),
+    "spinner": (components: ["Spinner", "Animator_Spinner_rot"]),
+    "sprite": (components: ["Sprite", "Animator_Sprite_frame"]),
+    "sampler": (components: ["Sampler"]),
+})

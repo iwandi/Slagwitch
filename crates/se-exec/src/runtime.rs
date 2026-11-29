@@ -258,6 +258,7 @@ impl Runtime {
     pub fn commit_swap(&mut self, p: PreparedSwap, schema_changed: bool) {
         let mut exec = p.exec;
         exec.adopt_uniforms(&self.exec);
+        exec.adopt_assets(&self.exec);
         if schema_changed {
             self.commands = Commands::default();
         }

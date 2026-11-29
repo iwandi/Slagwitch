@@ -7,8 +7,9 @@
 //! Pattern 0 = `none` (dead instance). User components and patterns follow.
 
 pub const SCHEMA_MAGIC: u32 = u32::from_le_bytes(*b"SESC");
-/// v3 (M6a): spatial domain table; v2 schemas (no domains) still parse.
-pub const SCHEMA_VERSION: u32 = 3;
+/// v3 (M6a): spatial domain table; v4 (A0/A1): asset types and the animation channel table.
+/// v2 and v3 schemas still parse.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// `PatternComp::flags`: the component is optional (added/removed per instance at runtime).
 pub const PCOMP_OPTIONAL: u8 = 1;
@@ -20,6 +21,9 @@ pub const PCOMP_GROUP: u8 = 4;
 /// recorded by jobs into transient per-frame streams. Bits 8..16 hold the key field index + 1
 /// (0 = unkeyed): an `InstanceRef` field that routes the command to its target's `Commands`.
 pub const COMP_COMMAND: u32 = 1;
+/// `ComponentDef::flags`: the entry is an asset type (A0, spec 09 §4.4): read-only blobs of its
+/// struct that the host uploads and jobs read through `Asset<T>`; never stored in patterns.
+pub const COMP_ASSET: u32 = 2;
 pub const CORE_GENERATION: u32 = 0;
 pub const CORE_PATTERN: u32 = 1;
 pub const PATTERN_NONE: u16 = 0;
@@ -84,7 +88,67 @@ pub struct SchemaHeader {
     pub total_len: u32,
     /// Spatial domains (v3); the table follows the defaults, 4-byte aligned.
     pub domain_count: u32,
-    pub _pad: u32,
+    /// Animation channels (v4); the table follows the domains.
+    pub channel_count: u32,
+}
+
+/// Interpolation of an animation channel (spec 09 §4.5).
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interp {
+    /// Numbers, vectors and matrices of f32: `a + (b - a) * s`.
+    Linear = 0,
+    /// Quaternions (F32x4): slerp between keys, normalized blends.
+    Rotation = 1,
+    /// The key at or before the time (integers, flags, InstanceRefs).
+    Step = 2,
+}
+
+impl Interp {
+    pub fn from_u8(v: u8) -> Option<Interp> {
+        Some(match v {
+            0 => Interp::Linear,
+            1 => Interp::Rotation,
+            2 => Interp::Step,
+            _ => return None,
+        })
+    }
+}
+
+/// `ChannelDef::flags`: sampling records `AnimEvent` commands for the keys it crosses.
+pub const CHANNEL_EVENTS: u8 = 1;
+
+/// An animation channel (A1, spec 09 §4.1): an animatable field, its interpolation and the
+/// generated types that carry it (contribution command, clip keys, animator and track).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelDef {
+    /// The animated field.
+    pub comp: u32,
+    pub field: u16,
+    pub interp: u8,
+    pub flags: u8,
+    /// Contribution command `Anim_<C>_<f>` (keyed by the target).
+    pub command: u32,
+    /// Clip key asset type `AnimKey_<C>_<f>`.
+    pub keys: u32,
+    /// Components `Animator_<C>_<f>` and `Track_<C>_<f>`.
+    pub animator: u32,
+    pub track: u32,
+    /// Phase of the generated track samplers.
+    pub phase_off: u32,
+    pub phase_len: u16,
+    pub _pad: u16,
+}
+const _: () = assert!(size_of::<ChannelDef>() == 32);
+
+impl ChannelDef {
+    pub fn interp(&self) -> Interp {
+        Interp::from_u8(self.interp).unwrap_or(Interp::Step)
+    }
+    pub fn events(&self) -> bool {
+        self.flags & CHANNEL_EVENTS != 0
+    }
 }
 
 /// A spatial domain (spec 01 §5.5, M6a): an implicit grid of `cell_size` cells over `bounds`,
@@ -207,6 +271,7 @@ pub struct Schema<'a> {
     strings_off: usize,
     defaults_off: usize,
     domains_off: usize,
+    channels_off: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +295,7 @@ impl<'a> Schema<'a> {
         if hdr.magic != SCHEMA_MAGIC {
             return Err(SchemaError::BadMagic);
         }
-        if hdr.version != SCHEMA_VERSION && hdr.version != 2 {
+        if !(2..=SCHEMA_VERSION).contains(&hdr.version) {
             return Err(SchemaError::BadVersion);
         }
         let comps_off = size_of::<SchemaHeader>();
@@ -241,15 +306,18 @@ impl<'a> Schema<'a> {
         let defaults_off = strings_off + hdr.strings_len as usize;
         let domains_off = (defaults_off + hdr.defaults_len as usize).next_multiple_of(4);
         let domains = if hdr.version >= 3 { hdr.domain_count as usize } else { 0 };
+        let channels_off = domains_off + domains * size_of::<DomainDef>();
+        let channels = if hdr.version >= 4 { hdr.channel_count as usize } else { 0 };
         if defaults_off + hdr.defaults_len as usize > bytes.len()
             || hdr.total_len as usize > bytes.len()
-            || domains_off + domains * size_of::<DomainDef>() > bytes.len()
+            || channels_off + channels * size_of::<ChannelDef>() > bytes.len()
         {
             return Err(SchemaError::Truncated);
         }
         let mut hdr = hdr;
         hdr.domain_count = domains as u32;
-        Ok(Schema { bytes, hdr, comps_off, fields_off, patterns_off, pcomps_off, strings_off, defaults_off, domains_off })
+        hdr.channel_count = channels as u32;
+        Ok(Schema { bytes, hdr, comps_off, fields_off, patterns_off, pcomps_off, strings_off, defaults_off, domains_off, channels_off })
     }
 
     pub fn bytes(&self) -> &'a [u8] {
@@ -268,6 +336,14 @@ impl<'a> Schema<'a> {
     /// True for command types (`COMP_COMMAND`).
     pub fn is_command(&self, c: u32) -> bool {
         self.component(c).flags & COMP_COMMAND != 0
+    }
+    /// True for asset types (`COMP_ASSET`, A0).
+    pub fn is_asset(&self, c: u32) -> bool {
+        self.component(c).flags & COMP_ASSET != 0
+    }
+    /// Command and asset types: struct types that are never stored in patterns.
+    pub fn is_type_only(&self, c: u32) -> bool {
+        self.component(c).flags & (COMP_COMMAND | COMP_ASSET) != 0
     }
     /// Key field index of a keyed command type.
     pub fn command_key(&self, c: u32) -> Option<u32> {
@@ -340,6 +416,30 @@ impl<'a> Schema<'a> {
     }
     pub fn find_domain(&self, name: &str) -> Option<u32> {
         (0..self.hdr.domain_count).find(|&d| self.domain_name(d) == name)
+    }
+    /// Animation channels (A1).
+    pub fn channel_count(&self) -> u32 {
+        self.hdr.channel_count
+    }
+    pub fn channel(&self, k: u32) -> ChannelDef {
+        assert!(k < self.hdr.channel_count);
+        rd(self.bytes, self.channels_off + k as usize * size_of::<ChannelDef>())
+    }
+    /// Phase of channel `k`'s generated track samplers.
+    pub fn channel_phase(&self, k: u32) -> &'a str {
+        let c = self.channel(k);
+        self.str(c.phase_off, c.phase_len)
+    }
+    /// The channel animating field `field` of component `comp`.
+    pub fn find_channel(&self, comp: u32, field: u16) -> Option<u32> {
+        (0..self.hdr.channel_count).find(|&k| {
+            let c = self.channel(k);
+            c.comp == comp && c.field == field
+        })
+    }
+    /// The channel whose contribution command is `command`.
+    pub fn channel_of_command(&self, command: u32) -> Option<u32> {
+        (0..self.hdr.channel_count).find(|&k| self.channel(k).command == command)
     }
     /// The spatial domain pattern `p` is indexed in.
     pub fn pattern_domain(&self, p: u16) -> Option<u32> {
@@ -477,11 +577,36 @@ mod builder {
         pub merge_threshold: f32,
     }
 
+    /// What a schema entry is.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Kind {
+        Component,
+        /// A command type and its key field.
+        Command(Option<String>),
+        Asset,
+    }
+
+    /// An animation channel declaration (A1): the field and the names of its generated types,
+    /// which must be declared too (se-schema generates them from `animation`).
+    #[derive(Clone, Debug)]
+    pub struct ChannelSpec {
+        /// `"Component.field"`.
+        pub field: String,
+        pub interp: Interp,
+        pub events: bool,
+        pub phase: String,
+        pub command: String,
+        pub keys: String,
+        pub animator: String,
+        pub track: String,
+    }
+
     #[derive(Default)]
     pub struct SchemaBuilder {
         domains: Vec<DomainSpec>,
-        comps: Vec<(String, Vec<FieldSpec>, Option<Option<String>>)>, // command: Some(key)
+        comps: Vec<(String, Vec<FieldSpec>, Kind)>,
         patterns: Vec<PatternSpec>,
+        channels: Vec<ChannelSpec>,
         epoch: u32,
     }
 
@@ -495,12 +620,22 @@ mod builder {
         }
         /// A component with fields; an empty field list declares a tag (presence-only) component.
         pub fn component(mut self, name: &str, fields: Vec<FieldSpec>) -> SchemaBuilder {
-            self.comps.push((name.to_string(), fields, None));
+            self.comps.push((name.to_string(), fields, Kind::Component));
+            self
+        }
+        /// An asset type (A0): host-uploaded blobs of this struct, read by jobs through `Asset<T>`.
+        pub fn asset(mut self, name: &str, fields: Vec<FieldSpec>) -> SchemaBuilder {
+            self.comps.push((name.to_string(), fields, Kind::Asset));
+            self
+        }
+        /// An animation channel (A1).
+        pub fn channel(mut self, c: ChannelSpec) -> SchemaBuilder {
+            self.channels.push(c);
             self
         }
         /// An command type (M4c). `key` names an `InstanceRef` field that routes commands to an `Commands`.
         pub fn command(mut self, name: &str, fields: Vec<FieldSpec>, key: Option<&str>) -> SchemaBuilder {
-            self.comps.push((name.to_string(), fields, Some(key.map(str::to_string))));
+            self.comps.push((name.to_string(), fields, Kind::Command(key.map(str::to_string))));
             self
         }
         pub fn domain(mut self, d: DomainSpec) -> SchemaBuilder {
@@ -514,8 +649,8 @@ mod builder {
 
         pub fn build(self) -> Result<Vec<u8>, String> {
             let mut comps = vec![
-                ("core.generation".to_string(), vec![FieldSpec::new("value", Scalar::U32, 1)], None),
-                ("core.pattern".to_string(), vec![FieldSpec::new("value", Scalar::U16, 1)], None),
+                ("core.generation".to_string(), vec![FieldSpec::new("value", Scalar::U32, 1)], Kind::Component),
+                ("core.pattern".to_string(), vec![FieldSpec::new("value", Scalar::U16, 1)], Kind::Component),
             ];
             comps.extend(self.comps);
             let mut patterns = vec![PatternSpec::new("none", &[])];
@@ -571,9 +706,10 @@ mod builder {
                     });
                 }
                 let flags = match command {
-                    None => 0,
-                    Some(None) => COMP_COMMAND,
-                    Some(Some(key)) => {
+                    Kind::Component => 0,
+                    Kind::Asset => COMP_ASSET,
+                    Kind::Command(None) => COMP_COMMAND,
+                    Kind::Command(Some(key)) => {
                         let k = fields
                             .iter()
                             .position(|f| &f.name == key)
@@ -584,8 +720,8 @@ mod builder {
                         COMP_COMMAND | ((k as u32 + 1) << 8)
                     }
                 };
-                if command.is_some() && fields.is_empty() {
-                    return Err(format!("command {name} needs at least one field"));
+                if *command != Kind::Component && fields.is_empty() {
+                    return Err(format!("command or asset type {name} needs at least one field"));
                 }
                 cdefs.push(ComponentDef { name_off: no, name_len: nl, field_count: fields.len() as u16, first_field: first, flags });
             }
@@ -607,8 +743,8 @@ mod builder {
                     if id < 2 {
                         return Err(format!("pattern {}: core components are implicit", p.name));
                     }
-                    if comps[id].2.is_some() {
-                        return Err(format!("pattern {}: {c} is an command type, not a component", p.name));
+                    if comps[id].2 != Kind::Component {
+                        return Err(format!("pattern {}: {c} is a command or asset type, not a component", p.name));
                     }
                     if pcomps[first as usize..].iter().any(|e| e.comp == id as u32) {
                         return Err(format!("pattern {}: component {c} listed twice", p.name));
@@ -722,13 +858,52 @@ mod builder {
             if pdefs.len() > u16::MAX as usize {
                 return Err("too many patterns".into());
             }
+            // animation channels: the field and its generated types
+            let mut chdefs: Vec<ChannelDef> = Vec::new();
+            for ch in &self.channels {
+                let find = |n: &str, kind: &Kind| -> Result<u32, String> {
+                    let i = comps.iter().position(|x| x.0 == n).ok_or_else(|| format!("channel {}: no type {n}", ch.field))?;
+                    let ok = match kind {
+                        Kind::Command(_) => matches!(comps[i].2, Kind::Command(Some(_))),
+                        k => comps[i].2 == *k,
+                    };
+                    if !ok {
+                        return Err(format!("channel {}: {n} has the wrong kind", ch.field));
+                    }
+                    Ok(i as u32)
+                };
+                let (cn, fname) = ch.field.rsplit_once('.').ok_or_else(|| format!("channel {}: must be \"Component.field\"", ch.field))?;
+                let ci = find(cn, &Kind::Component)?;
+                let fi = comps[ci as usize]
+                    .1
+                    .iter()
+                    .position(|f| f.name == fname)
+                    .ok_or_else(|| format!("channel {}: unknown field", ch.field))?;
+                if chdefs.iter().any(|d| d.comp == ci && d.field == fi as u16) {
+                    return Err(format!("channel {} declared twice", ch.field));
+                }
+                let (po, pl) = intern(&ch.phase)?;
+                chdefs.push(ChannelDef {
+                    comp: ci,
+                    field: fi as u16,
+                    interp: ch.interp as u8,
+                    flags: if ch.events { CHANNEL_EVENTS } else { 0 },
+                    command: find(&ch.command, &Kind::Command(None))?,
+                    keys: find(&ch.keys, &Kind::Asset)?,
+                    animator: find(&ch.animator, &Kind::Component)?,
+                    track: find(&ch.track, &Kind::Component)?,
+                    phase_off: po,
+                    phase_len: pl,
+                    _pad: 0,
+                });
+            }
 
             let body = size_of::<SchemaHeader>()
                 + (cdefs.len() + fdefs.len() + pdefs.len()) * 16
                 + pcomps.len() * 8
                 + strings.len()
                 + defaults.len();
-            let total = body.next_multiple_of(4) + ddefs.len() * size_of::<DomainDef>();
+            let total = body.next_multiple_of(4) + ddefs.len() * size_of::<DomainDef>() + chdefs.len() * size_of::<ChannelDef>();
             let hdr = SchemaHeader {
                 magic: SCHEMA_MAGIC,
                 version: SCHEMA_VERSION,
@@ -741,7 +916,7 @@ mod builder {
                 defaults_len: defaults.len() as u32,
                 total_len: total as u32,
                 domain_count: ddefs.len() as u32,
-                _pad: 0,
+                channel_count: chdefs.len() as u32,
             };
             let mut out = Vec::with_capacity(total);
             fn push<T: Copy>(out: &mut Vec<u8>, v: &T) {
@@ -756,6 +931,7 @@ mod builder {
             out.extend_from_slice(&defaults);
             out.resize(out.len().next_multiple_of(4), 0);
             ddefs.iter().for_each(|d| push(&mut out, d));
+            chdefs.iter().for_each(|d| push(&mut out, d));
             debug_assert_eq!(out.len(), total);
             Ok(out)
         }
@@ -763,4 +939,4 @@ mod builder {
 }
 
 #[cfg(feature = "std")]
-pub use builder::{DomainSpec, FieldSpec, PatternSpec, SchemaBuilder};
+pub use builder::{ChannelSpec, DomainSpec, FieldSpec, PatternSpec, SchemaBuilder};

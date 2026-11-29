@@ -27,7 +27,7 @@ pub use clock::{CLOCK_GAME, CLOCK_REAL, CLOCK_UI, CLOCK_WORLD, Clocks, MAX_CLOCK
 use se_fabric::{BlockRef, Fabric, PAGE, PAGE_BITS, PageLoc};
 use se_slang::abi::{ComputeFn, Library, VaryingInput};
 use se_slang::codegen::{self, Strategy};
-use se_slang::{CommandLayout, EntryLayout, Job, JobModule};
+use se_slang::{ChannelInfo, CommandLayout, EntryLayout, Job, JobModule};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -65,6 +65,8 @@ pub enum ExecError {
     UnknownJob(String),
     UnknownUniform(String),
     Load(String),
+    /// Asset uploads (A0): unknown type or id, or bytes that do not fit its layout.
+    Asset(String),
 }
 
 impl std::fmt::Display for ExecError {
@@ -104,6 +106,8 @@ struct Entry {
     regions: Vec<(u32, [usize; 6], Vec<usize>)>,
     /// `Commands<E>`: offsets of `q_`, `qf_`, `qc_`.
     queue: Option<[usize; 3]>,
+    /// `Asset<T>` (A0): offsets of `ad_`, `ax_`, `an_` per asset parameter.
+    assets: Vec<[usize; 3]>,
     layout: EntryLayout,
 }
 
@@ -189,6 +193,11 @@ impl Entry {
             Some(ib) => Some([off(&format!("q_{}", ib.param))?, off(&format!("qf_{}", ib.param))?, off(&format!("qc_{}", ib.param))?]),
             None => None,
         };
+        let assets = job
+            .assets
+            .iter()
+            .map(|a| Ok([off(&format!("ad_{}", a.param))?, off(&format!("ax_{}", a.param))?, off(&format!("an_{}", a.param))?]))
+            .collect::<Result<_, ExecError>>()?;
         let frame = job.decl.params.iter().find_map(|p| match &p.kind {
             se_slang::ParamKind::Uniform { ty } if ty == "Frame" => layout.params.get(&format!("u_{}", p.name)),
             _ => None,
@@ -223,8 +232,24 @@ impl Entry {
             queue,
             world,
             regions,
+            assets,
             layout,
         })
+    }
+
+    /// Writes the asset stores of the `Asset<T>` parameters into the template (A0). Valid until
+    /// the next upload (stores may move).
+    fn bind_assets(&mut self, job: &Job, stores: &[AssetStore]) {
+        for (a, &[d, x, n]) in job.assets.iter().zip(&self.assets) {
+            let s = stores.iter().find(|s| s.asset == a.asset).expect("asset store");
+            let t = &mut self.template;
+            let mut set = |off: usize, bytes: &[u8]| t[off..off + bytes.len()].copy_from_slice(bytes);
+            set(d, &(s.data.words.as_ptr() as usize).to_ne_bytes());
+            set(d + 8, &(s.data.len / s.layout.stride).to_ne_bytes());
+            set(x, &(s.index.as_ptr() as usize).to_ne_bytes());
+            set(x + 8, &s.index.len().to_ne_bytes());
+            set(n, &(s.len() as u32).to_ne_bytes());
+        }
     }
 
     /// Writes the fabric view of `Lookup<C>` parameters into the template. Valid until the
@@ -305,6 +330,67 @@ impl Bytes {
         }
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (self.words.as_mut_ptr() as *mut u8).add(self.len), b.len()) };
         self.len = new;
+    }
+}
+
+/// The blobs of one asset type (A0, spec 09 §4.4), as `Asset<T>` reads them: elements back to
+/// back after a zero sentinel element, and per id `(first element, count)` followed by `(0, 0)`.
+/// Uploads happen between frames (`&mut Executor`); ids are dense, in upload order.
+pub struct AssetStore {
+    pub asset: u32,
+    pub name: String,
+    pub layout: CommandLayout,
+    data: Bytes,
+    index: Vec<[u32; 2]>,
+}
+
+impl AssetStore {
+    fn new(asset: u32, name: String, layout: CommandLayout) -> AssetStore {
+        let mut data = Bytes::default();
+        data.resize(layout.stride);
+        AssetStore { asset, name, layout, data, index: vec![[0, 0]] }
+    }
+    /// Number of blobs.
+    pub fn len(&self) -> usize {
+        self.index.len() - 1
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The bytes of blob `id` (C layout, `layout.stride` per element).
+    pub fn get(&self, id: u32) -> Option<&[u8]> {
+        let [first, n] = *self.index[..self.len()].get(id as usize)?;
+        let s = self.layout.stride;
+        Some(&self.data.as_slice()[first as usize * s..(first + n) as usize * s])
+    }
+    fn check(&self, bytes: &[u8]) -> Result<(), ExecError> {
+        if !bytes.len().is_multiple_of(self.layout.stride) {
+            return Err(ExecError::Asset(format!(
+                "{}: {} bytes are not whole elements of {} bytes",
+                self.name,
+                bytes.len(),
+                self.layout.stride
+            )));
+        }
+        Ok(())
+    }
+    fn push(&mut self, bytes: &[u8]) -> u32 {
+        let first = (self.data.len / self.layout.stride) as u32;
+        self.data.extend(bytes);
+        let id = self.len() as u32;
+        *self.index.last_mut().unwrap() = [first, (bytes.len() / self.layout.stride) as u32];
+        self.index.push([0, 0]);
+        id
+    }
+    /// Replaces blob `id`: the store is rebuilt (uploads are load-time work).
+    fn replace(&mut self, id: u32, bytes: &[u8]) {
+        let blobs: Vec<Vec<u8>> =
+            (0..self.len() as u32).map(|i| if i == id { bytes.to_vec() } else { self.get(i).unwrap().to_vec() }).collect();
+        self.data.resize(self.layout.stride);
+        self.index = vec![[0, 0]];
+        for b in &blobs {
+            self.push(b);
+        }
     }
 }
 
@@ -978,6 +1064,8 @@ struct ExecJob {
     deps: Vec<u32>,
     /// `[Colored]` jobs: the shared coloring and this job's batch ranges (spec 08 §4.2).
     coloring: Option<Coloring>,
+    /// `Executor::asset_version` the asset bindings were written for (A0).
+    asset_version: u64,
 }
 
 /// Colors per `[Colored]` job, the last one being the overflow color (run sequentially).
@@ -1296,6 +1384,11 @@ pub struct Executor {
     indexes: Vec<DomainIndex>,
     /// Graph colorings of `[Colored]` jobs, shared between jobs (spec 08 §4.2).
     colors: Vec<Colors>,
+    /// One store per asset type of the schema (A0), and a counter bumped by every upload.
+    assets: Vec<AssetStore>,
+    asset_version: u64,
+    /// Animation channels (A1).
+    channels: Vec<ChannelInfo>,
     _lib: Library, // keep entries valid
 }
 
@@ -1349,6 +1442,7 @@ impl Executor {
                 last_run: 0,
                 scratch: Scratch::default(),
                 built_epoch: None,
+                asset_version: 0,
             });
         }
         // change tracking only for watched columns: writers of anything else pay nothing
@@ -1446,7 +1540,114 @@ impl Executor {
                 }
             };
         }
-        Ok(Executor { jobs, streams, command_names, changes, tick: 1, payload: Vec::new(), indexes, colors, _lib: lib })
+        let assets = module.assets.iter().map(|a| AssetStore::new(a.asset, a.name.clone(), a.layout.clone())).collect();
+        Ok(Executor {
+            jobs,
+            streams,
+            command_names,
+            changes,
+            tick: 1,
+            payload: Vec::new(),
+            indexes,
+            colors,
+            assets,
+            asset_version: 1,
+            channels: module.channels.clone(),
+            _lib: lib,
+        })
+    }
+
+    /// The schema id of asset type `name` (A0).
+    pub fn asset_type(&self, name: &str) -> Option<u32> {
+        self.assets.iter().find(|s| s.name == name).map(|s| s.asset)
+    }
+
+    /// The store of asset type `asset`.
+    pub fn assets(&self, asset: u32) -> Option<&AssetStore> {
+        self.assets.iter().find(|s| s.asset == asset)
+    }
+
+    fn store_mut(&mut self, asset: u32) -> Result<&mut AssetStore, ExecError> {
+        self.asset_version += 1; // jobs rebind at their next prepare
+        self.assets.iter_mut().find(|s| s.asset == asset).ok_or_else(|| ExecError::Asset(format!("no asset type #{asset}")))
+    }
+
+    /// Uploads a blob of asset type `asset` (C layout, whole elements) and returns its id. Jobs
+    /// read it through `Asset<T>` from the next frame on. Load-time work: may allocate.
+    pub fn add_asset(&mut self, asset: u32, bytes: &[u8]) -> Result<u32, ExecError> {
+        let s = self.store_mut(asset)?;
+        s.check(bytes)?;
+        Ok(s.push(bytes))
+    }
+
+    /// Replaces blob `id` of asset type `asset`.
+    pub fn set_asset(&mut self, asset: u32, id: u32, bytes: &[u8]) -> Result<(), ExecError> {
+        let s = self.store_mut(asset)?;
+        s.check(bytes)?;
+        if id as usize >= s.len() {
+            return Err(ExecError::Asset(format!("{}: no blob {id}", s.name)));
+        }
+        s.replace(id, bytes);
+        Ok(())
+    }
+
+    /// Uploads `elems` as a blob of the asset type `name`; `T` must have its C layout.
+    pub fn add_asset_of<T: Copy>(&mut self, name: &str, elems: &[T]) -> Result<u32, ExecError> {
+        let a = self.asset_type(name).ok_or_else(|| ExecError::Asset(format!("no asset type {name}")))?;
+        let stride = self.assets(a).unwrap().layout.stride;
+        if size_of::<T>() != stride {
+            return Err(ExecError::Asset(format!("{name}: elements are {stride} bytes, not {}", size_of::<T>())));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(elems.as_ptr() as *const u8, size_of_val(elems)) };
+        self.add_asset(a, bytes)
+    }
+
+    /// Carries the asset stores of `old` over (by name, where the layout is the same): a hot
+    /// swap keeps the uploaded clips and curves.
+    pub fn adopt_assets(&mut self, old: &Executor) {
+        for s in &mut self.assets {
+            if let Some(o) = old.assets.iter().find(|o| o.name == s.name && o.layout == s.layout) {
+                s.data.clear();
+                s.data.extend(o.data.as_slice());
+                s.index = o.index.clone();
+            }
+        }
+        self.asset_version += 1;
+    }
+
+    /// Animation channel `path` (`"Component.field"`, A1).
+    pub fn channel(&self, path: &str) -> Option<&ChannelInfo> {
+        self.channels.iter().find(|c| c.path == path)
+    }
+
+    /// Uploads a clip of channel `path`: keys `(time, value)` sorted by time; `T` must have the
+    /// field's size. Returns the clip id for `Animator_<C>_<f>.clip` / `Track_<C>_<f>.clip`.
+    pub fn add_clip<T: Copy>(&mut self, path: &str, keys: &[(f32, T)]) -> Result<u32, ExecError> {
+        let keys: Vec<(f32, T, u32)> = keys.iter().map(|&(t, v)| (t, v, 0)).collect();
+        self.add_clip_events(path, &keys)
+    }
+
+    /// Like `add_clip`, with an event id per key (0: none): sampling records an `AnimEvent` when
+    /// it crosses a key with an event, if the channel has `events: true`.
+    pub fn add_clip_events<T: Copy>(&mut self, path: &str, keys: &[(f32, T, u32)]) -> Result<u32, ExecError> {
+        let ch = self.channel(path).ok_or_else(|| ExecError::Asset(format!("no animation channel {path}")))?;
+        let l = &ch.key_layout;
+        let ((to, _), (vo, vs), (eo, _)) = (l.field("t").unwrap(), l.field("v").unwrap(), l.field("event").unwrap());
+        if vs != size_of::<T>() {
+            return Err(ExecError::Asset(format!("channel {path}: values are {vs} bytes, not {}", size_of::<T>())));
+        }
+        if keys.windows(2).any(|w| w[0].0 > w[1].0) || keys.iter().any(|k| !k.0.is_finite()) {
+            return Err(ExecError::Asset(format!("channel {path}: key times must be finite and ascending")));
+        }
+        let (stride, asset) = (l.stride, ch.keys);
+        let mut bytes = vec![0u8; keys.len() * stride];
+        for (i, (t, v, e)) in keys.iter().enumerate() {
+            let k = &mut bytes[i * stride..(i + 1) * stride];
+            k[to..to + 4].copy_from_slice(&t.to_ne_bytes());
+            k[vo..vo + vs].copy_from_slice(unsafe { std::slice::from_raw_parts(v as *const T as *const u8, vs) });
+            k[eo..eo + 4].copy_from_slice(&e.to_ne_bytes());
+        }
+        self.add_asset(asset, &bytes)
     }
 
     /// Copies the uniform values set on `old` (by job and parameter name, where the size is the
@@ -2167,9 +2368,16 @@ impl Executor {
             }
         }
         let ej = &mut self.jobs[id.0];
+        if ej.asset_version != self.asset_version && !ej.job.assets.is_empty() {
+            for e in [&mut ej.direct, &mut ej.masked, &mut ej.indexed] {
+                e.bind_assets(&ej.job, &self.assets);
+            }
+            ej.asset_version = self.asset_version;
+        }
         if !ej.watch.is_empty() {
             ej.last_run = tick; // later writes (stamped with a larger tick) show up next run
         }
+
         if let Some(wb) = &mut ej.world {
             wb.counts.fill(0);
             wb.data_ptr = wb.data.as_mut_ptr() as usize;

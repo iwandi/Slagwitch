@@ -150,6 +150,47 @@ pub struct Schema {
     pub commands: BTreeMap<String, CommandCfg>,
     #[serde(default)]
     pub spatial: BTreeMap<String, SpatialCfg>,
+    /// Asset types (A0, spec 09 §4.4): structs of read-only blobs the host uploads and jobs read
+    /// through `Asset<T>`.
+    #[serde(default)]
+    pub assets: BTreeMap<String, AssetCfg>,
+    /// Animation channels (A1, spec 09 §4.1): `"Component.field": (interp: Linear)`.
+    #[serde(default)]
+    pub animation: BTreeMap<String, ChannelCfg>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AssetCfg {
+    pub fields: Vec<FieldCfg>,
+}
+
+/// An animated field (spec 09 §4.1).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelCfg {
+    pub interp: Interp,
+    /// Keys with a non-zero `event` record `AnimEvent` commands when sampling crosses them.
+    #[serde(default)]
+    pub events: bool,
+    /// Phase of the generated track samplers (before every resolver phase).
+    #[serde(default = "animate_phase")]
+    pub phase: String,
+}
+
+fn animate_phase() -> String {
+    "animate".into()
+}
+
+/// Channel interpolation (spec 09 §4.5).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interp {
+    /// Numbers, vectors and matrices of F32.
+    Linear,
+    /// Quaternions (F32x4): slerp between keys, normalized blends.
+    Rotation,
+    /// The key at or before the time: any type.
+    Step,
 }
 
 #[derive(Deserialize, Debug, Clone)]

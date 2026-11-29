@@ -30,5 +30,5 @@ fn bad_event_definitions_are_rejected() {
     let empty = SchemaBuilder::new().command("Ping", vec![], None).build().unwrap_err();
     assert!(empty.contains("needs at least one field"), "{empty}");
     let in_pattern = SchemaBuilder::new().command("Hit", hit(), None).pattern(PatternSpec::new("p", &["Hit"])).build().unwrap_err();
-    assert!(in_pattern.contains("Hit is an command type"), "{in_pattern}");
+    assert!(in_pattern.contains("Hit is a command or asset type"), "{in_pattern}");
 }

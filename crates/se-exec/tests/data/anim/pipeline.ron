@@ -1,0 +1,9 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Animation (spec 09 §4): tracks sample in `animate`, resolvers combine in `resolve`. Both run on
+// `real`, so each animator and track advances on its own clock (pausing `game` stops what runs on
+// game and world, not the UI). The mock physics step runs on `world`.
+Pipeline(
+    phases: ["animate", "resolve", "physics", "react"],
+    phase_clocks: { "animate": "real", "resolve": "real", "physics": "world", "react": "real" },
+    ambiguity: Error,
+)

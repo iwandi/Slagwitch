@@ -28,6 +28,8 @@ Decided by spike S5 (`spikes/s5-job-model`):
 | `[Handle] uint64_t me` | The slot's own handle (`generation << 32 \| id`), for commands about itself (M4d) | read |
 | `[PerSlot(n)] CommandBuffer<E> name` | Records typed commands E (`hits.record(e)`), up to n per slot (default 1) (§6.2) | append to E |
 | `Commands<E> name` | The keyed commands E addressed to this slot's instance, in record order (`count()`, `get(k)`). At most one per job; the job then runs only over instances that received commands (§6.2) | read of E |
+| `Asset<T> name` | Read-only blobs of asset type T (schema `assets`) uploaded by the host and shared by every job: `assets()`, `has(id)`, `count(id)`, `get(id, k)`; unknown ids have no elements, indices are clamped (spec 09 §4.4, A0) | none (host data) |
+| `Contributions<E> name` | A **resolver**'s contributions to an animated value (E = a channel's `Anim_C_f`): `count()`, `get(k)`. The glue runs the job twice: under its name over instances with `Animator_C_f` (one sampled contribution, no routing) and as `<name>.tracks` over instances that received track contributions (like `Commands<E>`), after the first (spec 09 §4.2, A1) | read of E |
 | `[PerSlot(n)] [RecordWords(w)] WorldCommands name` | Structural commands: `despawn(h)`, `add(h, COMP_X)`, `add_value(h, value)`, `remove(h, COMP_X)`; lists: `push(h, COMP_X)`, `push_value(h, value)`, `remove_at(h, COMP_X, k)`, `clear(h, COMP_X)` (M4f); `spawn(PATTERN_x)` returns a provisional handle for later records of the slot (P1, 08 §4.5). `[RecordWords]`: payload words per record (default: the largest component) (§6.3, M4d) | none (deferred) |
 | any other `T x` | Per-batch **uniform**: frame data, job params (`params.slang`) | read (must be `in`) |
 

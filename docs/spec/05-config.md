@@ -129,8 +129,21 @@ Schema(
             merge_threshold: 0.25,
         ),
     },
+
+    assets: {                       // asset types (A0, 09 §4.4): host-uploaded blobs, read through Asset<T>
+        "Curve": ( fields: [ (name: "t", ty: F32), (name: "v", ty: F32) ] ),
+    },
+
+    animation: {                    // animation channels (A1, 09 §4.1)
+        "Transform.pos": (interp: Linear),
+        "Transform.rot": (interp: Rotation),            // F32x4 quaternions
+        "Door.open":     (interp: Linear, events: true), // keys with an event id record AnimEvent
+        "Sprite.frame":  (interp: Step, phase: "animate"), // phase of the track samplers (default)
+    },
 )
 ```
+
+**Assets and channels (A0/A1):** `assets` declares struct types that are never stored in patterns; the host uploads blobs of them (`Executor::add_asset`) and jobs read them by id. Each `animation` channel `C.f` generates the command `Anim_C_f { target, value, weight, layer, mode }` (keyed by `target`), the asset `AnimKey_C_f { t, v, event }` (clip keys), the components `Animator_C_f { clip, time, speed, weight, clock, wrap }` and `Track_C_f { target, clip, time, speed, weight, clock, wrap, layer, mode }` for patterns to list, and (if any channel has `events`) the command `AnimEvent { target, event, channel, time }`. `interp`: `Linear` (F32 scalars, vectors, matrices), `Rotation` (F32x4), `Step` (any type).
 
 **Scalar type variants:** `U8 U16 U32 U64 I8 I16 I32 I64 F16 F32 F64 Bool32`, vectors `F32x2 F32x3 F32x4` (and the same for the integer types), `F32x3x3 F32x4x4`, `Array(ty, n)` and `InstanceRef`. An `InstanceRef` without `default` starts as the null handle (M4b).
 

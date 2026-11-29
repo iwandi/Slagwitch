@@ -2,7 +2,7 @@
 //!   [noinline] <job>__<S>__batch(columns..., extras..., uniforms..., count, id_start)  - the loop
 //!   [shader("compute")][numthreads(1,1,1)] <job>__<S>(uniform ...)                     - the entry
 //! All strategies live in one module with unique entry names.
-use crate::discover::{JobDecl, ParamKind};
+use crate::discover::{JobDecl, ParamKind, Variant};
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,7 +19,10 @@ fn region_types(job: &JobDecl, param: &str) -> Vec<String> {
 }
 
 pub fn entry_name(job: &JobDecl, s: Strategy) -> String {
-    format!("{}__{s:?}", job.func)
+    match job.variant {
+        Variant::Job => format!("{}__{s:?}", job.func),
+        Variant::Animator => format!("{}__anim__{s:?}", job.func),
+    }
 }
 
 /// (type, name) of every argument, in order. Names are the binding contract with the glue:
@@ -104,6 +107,12 @@ pub fn arguments(job: &JobDecl, s: Strategy) -> Vec<(String, String)> {
         a.push(("StructuredBuffer<uint>".into(), format!("qf_{name}")));
         a.push(("StructuredBuffer<uint>".into(), format!("qc_{name}")));
     }
+    // Asset<T> (A0): elements, per-blob (first, count) and the blob count
+    for (name, ty) in job.assets() {
+        a.push((format!("StructuredBuffer<{ty}>"), format!("ad_{name}")));
+        a.push(("StructuredBuffer<uint2>".into(), format!("ax_{name}")));
+        a.push(("uint".into(), format!("an_{name}")));
+    }
     for p in &job.params {
         if let ParamKind::Uniform { ty } = &p.kind {
             a.push((ty.clone(), format!("u_{}", p.name)));
@@ -152,6 +161,9 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
     for (name, command, _) in job.buffers() {
         writeln!(out, "    CommandBuffer<{command}> a_{name} = CommandBuffer<{command}>(b_{name}, bn_{name}, bc_{name});").unwrap();
     }
+    for (name, ty) in job.assets() {
+        writeln!(out, "    Asset<{ty}> a_{name} = Asset<{ty}>(ad_{name}, ax_{name}, an_{name});").unwrap();
+    }
     writeln!(out, "    for (uint i = 0; i < count; ++i)\n    {{").unwrap();
     match s {
         Strategy::Masked => writeln!(out, "        if (((mask[i >> 5] >> (i & 31u)) & 1u) == 0u) continue;").unwrap(),
@@ -166,6 +178,7 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
     let mut store = Vec::new();
     for p in &job.params {
         let v = format!("a_{}", p.name);
+        let n0 = call.len();
         match &p.kind {
             ParamKind::Field { col } => {
                 let c = &job.columns[*col];
@@ -201,6 +214,7 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
             | ParamKind::RwLookup { .. }
             | ParamKind::Record { .. }
             | ParamKind::World { .. }
+            | ParamKind::Asset { .. }
             | ParamKind::Region { .. } => call.push(v),
             ParamKind::Span { col } => {
                 let c = &job.columns[*col];
@@ -224,14 +238,30 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
                 writeln!(out, "        uint64_t {v} = fab_handle(fw, fshift, fgen, {id});").unwrap();
                 call.push(v);
             }
-            ParamKind::Queue { command } => {
+            ParamKind::Queue { command, contributions } => {
                 let n = &p.name;
-                writeln!(out, "        Commands<{command}> {v} = Commands<{command}>(q_{n}, qf_{n}[i], qc_{n}[i]);").unwrap();
+                let ty = if *contributions { "Contributions" } else { "Commands" };
+                writeln!(out, "        {ty}<{command}> {v} = {ty}<{command}>(q_{n}, qf_{n}[i], qc_{n}[i]);").unwrap();
+                call.push(v);
+            }
+            ParamKind::Animate { command, channel, animator, clips, frame, events } => {
+                // the animator path (spec 09 §4.2): advance and sample, one contribution
+                let ev = match events {
+                    Some((buf, me)) => format!(", a_{buf}, a_{me}"),
+                    None => String::new(),
+                };
+                writeln!(out, "        {command} c_{} = anim_animator_{channel}(a_{animator}, a_{clips}, u_{frame}{ev});", p.name).unwrap();
+                writeln!(out, "        Contributions<{command}> {v} = Contributions<{command}>(c_{});", p.name).unwrap();
                 call.push(v);
             }
             ParamKind::Uniform { .. } => call.push(format!("u_{}", p.name)),
         }
+        // hidden parameters (resolver variants) are bound and loaded, not passed
+        if p.hidden {
+            call.truncate(n0);
+        }
     }
+
     writeln!(out, "        {}({});", job.func, call.join(", ")).unwrap();
     for st in store {
         writeln!(out, "        {st}").unwrap();

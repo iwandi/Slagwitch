@@ -29,9 +29,11 @@ pub use block::{BlockRef, Format, Kind};
 pub use fabric::{BlockView, Fabric, FabricError, FieldMap, FieldRef, Handle, LookupView, PageLoc, Stats};
 #[cfg(feature = "std")]
 pub use fabric::{MigrationPlan, MigrationStats};
-pub use schema::{COMP_COMMAND, CORE_GENERATION, CORE_PATTERN, DomainDef, PATTERN_NONE, Scalar, Schema};
+pub use schema::{
+    CHANNEL_EVENTS, COMP_ASSET, COMP_COMMAND, CORE_GENERATION, CORE_PATTERN, ChannelDef, DomainDef, Interp, PATTERN_NONE, Scalar, Schema,
+};
 #[cfg(feature = "std")]
-pub use schema::{DomainSpec, FieldSpec, PatternSpec, SchemaBuilder};
+pub use schema::{ChannelSpec, DomainSpec, FieldSpec, PatternSpec, SchemaBuilder};
 
 #[cfg(feature = "std")]
 impl Fabric {

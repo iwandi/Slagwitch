@@ -2074,7 +2074,7 @@ impl Fabric {
                         if nc < 2 {
                             return true; // core streams are copied whole
                         }
-                        if ns.is_command(nc) || os.is_command(oc) || np == 0 {
+                        if ns.is_type_only(nc) || os.is_type_only(oc) || np == 0 {
                             return false;
                         }
                         match (os.pattern_entry(op, oc), ns.pattern_entry(np, nc)) {
@@ -2194,7 +2194,7 @@ impl Fabric {
         let mut converted = std::vec![false; end as usize];
         for nc in 2..ns.component_count() {
             let Some(oc) = plan.components[nc as usize] else { continue };
-            if ns.is_command(nc) || os.is_command(oc) {
+            if ns.is_type_only(nc) || os.is_type_only(oc) {
                 continue;
             }
             // only extents whose new pattern stores nc differently need the per-instance path
@@ -2390,7 +2390,7 @@ impl Fabric {
                 if nc < 2 {
                     return true;
                 }
-                if ns.is_command(nc) || os.is_command(oc) || !same_layout(oc, nc) {
+                if ns.is_type_only(nc) || os.is_type_only(oc) || !same_layout(oc, nc) {
                     return false;
                 }
                 (1..os.pattern_count() as u16).all(|op| {
@@ -2519,10 +2519,10 @@ impl Fabric {
         let mut mark = |id: u32| converted[(id / 64) as usize] |= 1 << (id % 64);
         let rebuild = (|| -> Result<(), FabricError> {
             for nc in 2..ns.component_count() {
-                if kept[nc as usize] || ns.is_command(nc) {
+                if kept[nc as usize] || ns.is_type_only(nc) {
                     continue;
                 }
-                let oc = plan.components[nc as usize].filter(|&oc| !os.is_command(oc));
+                let oc = plan.components[nc as usize].filter(|&oc| !os.is_type_only(oc));
                 let old_l1 = oc.map_or(BlockRef(0), |oc| self.stream_in(old_root.streams_block, oc).l1);
                 for &(start, pages, np) in &exts {
                     let Some(e) = ns.pattern_entry(np, nc) else { continue }; // not in the new pattern

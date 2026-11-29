@@ -187,3 +187,63 @@ fn lookup1_storage_and_optional_components() {
     let text = report(&compile(&p).err().unwrap());
     assert!(text.contains("listed in both components and optional"), "{text}");
 }
+
+/// Spec 09 §4 (A0/A1): asset types and animation channels compile into the schema with their
+/// generated types; interpolations that do not fit the field and name clashes are errors.
+#[test]
+fn animation_channels_generate_their_types() {
+    let text = r#"Schema(
+        components: {
+            "Door": (fields: [(name: "open", ty: F32), (name: "state", ty: U32)]),
+            "Pose": (fields: [(name: "rot", ty: F32x4)]),
+        },
+        assets: { "Curve": (fields: [(name: "t", ty: F32), (name: "v", ty: F32)]) },
+        animation: {
+            "Door.open": (interp: Linear, events: true),
+            "Door.state": (interp: Step, phase: "tweens"),
+            "Pose.rot": (interp: Rotation),
+        },
+    )"#;
+    let mut p = Project::default();
+    let mut errs = Vec::new();
+    p.add_schema(parse_str(None, text).unwrap(), None, &mut errs);
+    p.add_patterns(parse_str(None, r#"Patterns({ "door": (components: ["Door", "Animator_Door_open"]) })"#).unwrap(), None, &mut errs);
+    assert!(errs.is_empty());
+    // compile expands the channels of a project built in code
+    let c = compile(&p).unwrap_or_else(|e| panic!("{}", report(&e)));
+    let f = Fabric::create(c.arena, &c.schema).unwrap();
+    let s = f.schema();
+    assert_eq!(s.channel_count(), 3);
+    let curve = s.find_component("Curve").unwrap();
+    assert!(s.is_asset(curve) && !s.is_command(curve) && s.is_type_only(curve));
+    let open = s.find_channel(s.find_component("Door").unwrap(), 0).unwrap();
+    let ch = s.channel(open);
+    assert!(ch.events() && ch.interp() == se_fabric::Interp::Linear);
+    assert_eq!(s.component_name(ch.command), "Anim_Door_open");
+    assert_eq!(s.command_key(ch.command), Some(0), "contributions are keyed by their target");
+    assert!(s.is_asset(ch.keys) && s.component_name(ch.animator) == "Animator_Door_open");
+    assert_eq!(s.channel_phase(open), "animate");
+    assert_eq!(s.channel_phase(s.find_channel(s.find_component("Door").unwrap(), 1).unwrap()), "tweens");
+    assert!(s.find_component("AnimEvent").is_some_and(|e| s.is_command(e)));
+    assert!(f.field("Animator_Door_open.speed").is_some());
+
+    let bad = r#"Schema(
+        components: { "Door": (fields: [(name: "open", ty: F32), (name: "id", ty: U32)]), "Anim_Door_open": (fields: [(name: "x", ty: F32)]) },
+        animation: { "Door.id": (interp: Linear), "Door.open": (interp: Rotation), "Door.shut": (interp: Step) },
+    )"#;
+    let mut p = Project::default();
+    p.add_schema(parse_str(None, bad).unwrap(), None, &mut errs);
+    p.expand_animation(&mut errs);
+    let e = report(&errs);
+    assert!(e.contains("\"Door.id\": interp Linear does not apply to U32"), "{e}");
+    assert!(e.contains("\"Door.open\": interp Rotation does not apply to F32"), "{e}");
+    assert!(e.contains("\"Door.shut\": no such component field"), "{e}");
+    let clash = r#"Schema(
+        components: { "Door": (fields: [(name: "open", ty: F32)]), "Anim_Door_open": (fields: [(name: "x", ty: F32)]) },
+        animation: { "Door.open": (interp: Linear) },
+    )"#;
+    let (mut p, mut errs) = (Project::default(), Vec::new());
+    p.add_schema(parse_str(None, clash).unwrap(), None, &mut errs);
+    p.expand_animation(&mut errs);
+    assert!(report(&errs).contains("its generated type Anim_Door_open is already defined"), "{}", report(&errs));
+}

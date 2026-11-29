@@ -75,8 +75,29 @@ pub enum ParamKind {
         per_slot: u32,
     },
     /// `Commands<E> name`: the keyed commands addressed to the slot's instance (M4c).
+    /// `Contributions<E> name` (`contributions`): a resolver's contributions to an animated
+    /// value (spec 09 §4.3); this form is the track path, routed like `Commands<E>`.
     Queue {
         command: String,
+        contributions: bool,
+    },
+    /// `Asset<T> name`: read-only asset blobs of asset type T (spec 09 §4.4, A0).
+    Asset {
+        ty: String,
+    },
+    /// The animator path of a resolver (synthesized, spec 09 §4.2): the slot's animator (hidden
+    /// `[Component]` parameter `animator`) is advanced and sampled from the clips (hidden `Asset`
+    /// parameter `clips`) into the single contribution passed to the resolver.
+    Animate {
+        command: String,
+        /// Channel suffix `<C>_<f>` of the generated helpers.
+        channel: String,
+        animator: String,
+        clips: String,
+        /// The `Frame` uniform parameter.
+        frame: String,
+        /// Event channels: the hidden `CommandBuffer<AnimEvent>` and `[Handle]` parameters.
+        events: Option<(String, String)>,
     },
     Uniform {
         ty: String,
@@ -88,6 +109,19 @@ pub struct Param {
     pub name: String,
     pub dir: Direction,
     pub kind: ParamKind,
+    /// Synthesized by the glue (resolver variants, spec 09 §4.2): bound and loaded, but not an
+    /// argument of the job function.
+    pub hidden: bool,
+}
+
+/// Which form of a job this declaration is (spec 09 §4.2: a resolver runs as two jobs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Variant {
+    /// An ordinary job, or a resolver's track path (contributions routed as commands).
+    #[default]
+    Job,
+    /// A resolver's animator path: entries `<func>__anim__<strategy>`.
+    Animator,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +140,7 @@ pub struct JobDecl {
     pub colored: Vec<String>,
     /// Snapshot column types of each Region parameter (filled in by resolve, used by codegen).
     pub region_types: Vec<(String, Vec<String>)>,
+    pub variant: Variant,
     pub params: Vec<Param>,
     pub columns: Vec<Column>,
 }
@@ -165,10 +200,27 @@ impl JobDecl {
             })
             .collect()
     }
-    /// The `Commands<E>` parameter, if any: (param, command type).
+    /// The `Commands<E>` (or `Contributions<E>`) parameter, if any: (param, command type).
     pub fn queue(&self) -> Option<(String, String)> {
         self.params.iter().find_map(|p| match &p.kind {
-            ParamKind::Queue { command } => Some((p.name.clone(), command.clone())),
+            ParamKind::Queue { command, .. } => Some((p.name.clone(), command.clone())),
+            _ => None,
+        })
+    }
+    /// `Asset<T>` parameters: (param, asset type).
+    pub fn assets(&self) -> Vec<(String, String)> {
+        self.params
+            .iter()
+            .filter_map(|p| match &p.kind {
+                ParamKind::Asset { ty } => Some((p.name.clone(), ty.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+    /// The contribution command of a resolver (`Contributions<E>`, either path).
+    pub fn contributions(&self) -> Option<String> {
+        self.params.iter().find_map(|p| match &p.kind {
+            ParamKind::Queue { command, contributions: true } | ParamKind::Animate { command, .. } => Some(command.clone()),
             _ => None,
         })
     }
@@ -375,21 +427,28 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
                     None => 1,
                 };
                 ParamKind::Record { command, per_slot }
-            } else if let Some(command) = generic_arg(&ty, "Commands") {
+            } else if let Some(ty) = generic_arg(&ty, "Asset") {
                 if dir != Direction::In {
-                    return Err(format!("job {func}: Commands parameter {pname} must be an input"));
+                    return Err(format!("job {func}: Asset parameter {pname} must be an input"));
+                }
+                ParamKind::Asset { ty }
+            } else if let Some((command, contributions)) =
+                generic_arg(&ty, "Commands").map(|c| (c, false)).or_else(|| generic_arg(&ty, "Contributions").map(|c| (c, true)))
+            {
+                if dir != Direction::In {
+                    return Err(format!("job {func}: Commands / Contributions parameter {pname} must be an input"));
                 }
                 if params.iter().any(|p: &Param| matches!(p.kind, ParamKind::Queue { .. })) {
-                    return Err(format!("job {func}: at most one Commands parameter per job"));
+                    return Err(format!("job {func}: at most one Commands or Contributions parameter per job"));
                 }
-                ParamKind::Queue { command }
+                ParamKind::Queue { command, contributions }
             } else {
                 if dir != Direction::In {
                     return Err(format!("job {func}: uniform parameter {pname} cannot be out/inout"));
                 }
                 ParamKind::Uniform { ty: ty.text() }
             };
-            params.push(Param { name: pname, dir, kind });
+            params.push(Param { name: pname, dir, kind, hidden: false });
         }
 
         jobs.push(JobDecl {
@@ -403,7 +462,9 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
             changed: list(&attr("Changed")),
             colored: list(&attr("Colored")),
             region_types: Vec::new(),
+            variant: Variant::Job,
             params,
+
             columns,
         });
     }

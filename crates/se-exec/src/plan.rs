@@ -129,14 +129,28 @@ fn keys(ex: &Executor, j: usize, g: WriteGranularity) -> Vec<(u32, u16, Access, 
     v
 }
 
-/// First conflicting key between two jobs, as "Component.field" (or "Lookup<C>") text.
+/// True if no instance can match both jobs: one requires a component the other excludes
+/// (`[With]` / `[Without]`, e.g. resolvers for bodies and for everything else, spec 09 §4.3).
+fn disjoint(ex: &Executor, a: usize, b: usize) -> bool {
+    let (ja, jb) = (ex.job(JobId(a)), ex.job(JobId(b)));
+    ja.required().any(|c| jb.without.contains(&c)) || jb.required().any(|c| ja.without.contains(&c))
+}
+
+/// First conflicting key between two jobs, as "Component.field" (or "Lookup<C>") text. Jobs over
+/// disjoint instances never conflict on their own columns, only through Lookup, RWLookup and
+/// `[Changed]` (which reach or watch other instances' pages).
 fn conflict(ex: &Executor, a: usize, b: usize, g: WriteGranularity) -> Option<(String, bool, bool)> {
     let (ka, kb) = (keys(ex, a, g), keys(ex, b, g));
+    let indirect = |l: &str| l.starts_with("Lookup<") || l.starts_with("RWLookup<") || l == "[Changed]";
+    let apart = disjoint(ex, a, b);
     for (c, f, xa, la) in &ka {
         for (c2, f2, xb, lb) in &kb {
+            if apart && !indirect(la) && !indirect(lb) {
+                continue;
+            }
             if c == c2 && f == f2 && (*xa != Access::Read || *xb != Access::Read) {
                 // a write always involves a column; name it, and the Lookup that reads it
-                let indirect = |l: &str| l.starts_with("Lookup<") || l.starts_with("RWLookup<") || l == "[Changed]";
+
                 let label = match (indirect(la), indirect(lb)) {
                     (true, _) => format!("{lb} via {la}"),
                     (_, true) => format!("{la} via {lb}"),

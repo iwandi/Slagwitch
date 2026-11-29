@@ -17,9 +17,11 @@ mod ffi;
 mod json;
 
 pub use compile::{EntryLayout, ParamLayout};
-pub use discover::{Access, JobDecl, ParamKind};
+pub use discover::{Access, JobDecl, ParamKind, Variant};
 
-use se_fabric::{CORE_GENERATION, CORE_PATTERN, Scalar, Schema};
+use discover::{Column, Param};
+use ffi::Direction;
+use se_fabric::{CORE_GENERATION, CORE_PATTERN, Interp, Scalar, Schema};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -121,7 +123,7 @@ pub fn schema_module(schema: &Schema) -> Result<String, String> {
     // component ids for WorldCommands.add / remove (tags included)
     for c in 0..schema.component_count() {
         let name = schema.component_name(c);
-        if c != CORE_GENERATION && c != CORE_PATTERN && !schema.is_command(c) && is_ident(name) {
+        if c != CORE_GENERATION && c != CORE_PATTERN && !schema.is_type_only(c) && is_ident(name) {
             writeln!(out, "public static const uint COMP_{name} = {c}u;").unwrap();
         }
     }
@@ -197,7 +199,352 @@ pub fn schema_module(schema: &Schema) -> Result<String, String> {
     for d in 0..schema.domain_count() {
         region_module(&mut out, schema, d)?;
     }
+    for k in 0..schema.channel_count() {
+        channel_module(&mut out, schema, k);
+    }
     Ok(out)
+}
+
+/// Suffix `<Component>_<field>` of a channel's generated names, its field path and Slang type.
+fn channel_names(schema: &Schema, k: u32) -> (String, String, String) {
+    let ch = schema.channel(k);
+    let comp = schema.component_name(ch.comp);
+    let fd = schema.component_field(ch.comp, ch.field as u32);
+    let fname = schema.field_name(&fd);
+    let ty = field_type_spelling(Scalar::from_u8(fd.scalar).unwrap_or(Scalar::U32), fd.lanes);
+    (format!("{comp}_{fname}"), format!("{comp}.{fname}"), ty)
+}
+
+/// Generated helpers of animation channel `k` (spec 09 §4): the clip sampler for the field's
+/// type and interpolation, the animator and track steps, and the layered blend library resolvers
+/// call. `Anim_<n>`, `AnimKey_<n>`, `Animator_<n>` and `Track_<n>` are generated structs above.
+fn channel_module(out: &mut String, schema: &Schema, k: u32) {
+    let ch = schema.channel(k);
+    let (n, path, ty) = channel_names(schema, k);
+    let interp = ch.interp();
+    let w = |out: &mut String, s: &str| out.push_str(s);
+    writeln!(out, "// ---- animation channel {path} ({interp:?}{}) ----", if ch.events() { ", events" } else { "" }).unwrap();
+    writeln!(out, "public static const uint CHANNEL_{n} = {k}u;").unwrap();
+    let mix = match interp {
+        Interp::Linear => "a + (b - a) * s",
+        Interp::Rotation => "fab_quat_slerp(a, b, s)",
+        Interp::Step => "s < 1.0 ? a : b",
+    };
+    writeln!(out, "// interpolation between two keys (s in [0, 1])").unwrap();
+    writeln!(out, "public {ty} anim_mix_{n}({ty} a, {ty} b, float s) {{ return {mix}; }}").unwrap();
+    writeln!(out, "// clip length: the time of its last key").unwrap();
+    writeln!(
+        out,
+        "public float anim_length_{n}(Asset<AnimKey_{n}> clips, uint clip)\n{{\n    uint cnt = clips.count(clip);\n    return cnt == 0u ? 0.0 : clips.get(clip, cnt - 1u).t;\n}}"
+    )
+    .unwrap();
+    writeln!(out, "// value of clip `clip` at clip time `at` (keys sorted by time; held before the first and after the last)").unwrap();
+    writeln!(out, "public {ty} anim_sample_{n}(Asset<AnimKey_{n}> clips, uint clip, float at)\n{{").unwrap();
+    w(out, "    uint cnt = clips.count(clip);\n");
+    writeln!(out, "    AnimKey_{n} a = clips.get(clip, 0u);").unwrap();
+    w(out, "    if (cnt <= 1u || at <= a.t)\n        return a.v;\n");
+    writeln!(out, "    AnimKey_{n} b = clips.get(clip, cnt - 1u);").unwrap();
+    w(out, "    if (at >= b.t)\n        return b.v;\n");
+    w(out, "    uint lo = 0u;\n    uint hi = cnt - 1u;\n    while (hi - lo > 1u)\n    {\n        uint mid = (lo + hi) >> 1;\n");
+    w(out, "        if (clips.get(clip, mid).t <= at)\n            lo = mid;\n        else\n            hi = mid;\n    }\n");
+    w(out, "    a = clips.get(clip, lo);\n    b = clips.get(clip, hi);\n");
+    writeln!(out, "    return anim_mix_{n}(a.v, b.v, (at - a.t) / max(b.t - a.t, 1.0e-20));\n}}").unwrap();
+    let (ev_params, ev_args) = if ch.events() {
+        writeln!(out, "// records an AnimEvent for every event key crossed moving from position p0 by d").unwrap();
+        writeln!(
+            out,
+            "public void anim_events_{n}(Asset<AnimKey_{n}> clips, uint clip, float p0, float d, float len, uint wrap, uint64_t target, CommandBuffer<AnimEvent> ev)\n{{"
+        )
+        .unwrap();
+        w(out, "    uint cnt = clips.count(clip);\n    for (uint k = 0u; k < cnt; ++k)\n    {\n");
+        writeln!(out, "        AnimKey_{n} key = clips.get(clip, k);").unwrap();
+        w(out, "        if (key.event == 0u || !fab_anim_crossed(p0, d, key.t, len, wrap))\n            continue;\n");
+        w(out, "        AnimEvent e;\n        e.target = target;\n        e.event = key.event;\n");
+        writeln!(out, "        e.channel = CHANNEL_{n};\n        e.time = key.t;\n        ev.record(e);\n    }}\n}}").unwrap();
+        (", CommandBuffer<AnimEvent> ev, uint64_t me", true)
+    } else {
+        ("", false)
+    };
+    // animator path: one contribution, no routing
+    writeln!(out, "// advances an animator on its clock and samples its clip: the animator path's contribution").unwrap();
+    writeln!(out, "public Anim_{n} anim_animator_{n}(inout Animator_{n} an, Asset<AnimKey_{n}> clips, Frame frame{ev_params})\n{{")
+        .unwrap();
+    writeln!(out, "    float len = anim_length_{n}(clips, an.clip);").unwrap();
+    w(
+        out,
+        "    float d = frame.dt_of(an.clock) * an.speed;\n    float p0 = an.time;\n    an.time = fab_anim_advance(p0, d, len, an.wrap);\n",
+    );
+    if ev_args {
+        writeln!(out, "    anim_events_{n}(clips, an.clip, p0, d, len, an.wrap, me, ev);").unwrap();
+    }
+    writeln!(out, "    Anim_{n} c = Anim_{n}.zero();").unwrap();
+    writeln!(out, "    c.target = {};", if ev_args { "me" } else { "INSTANCE_NULL" }).unwrap();
+    writeln!(out, "    c.value = anim_sample_{n}(clips, an.clip, fab_anim_local(an.time, len, an.wrap));").unwrap();
+    w(out, "    c.weight = clips.count(an.clip) > 0u ? an.weight : 0.0;\n    return c;\n}\n");
+    // track path: a contribution routed to the target
+    let (tp, ta) = if ev_args { (", CommandBuffer<AnimEvent> ev", true) } else { ("", false) };
+    writeln!(out, "// advances a track and records its contribution to the target (the track path)").unwrap();
+    writeln!(
+        out,
+        "public void anim_track_{n}(inout Track_{n} tr, Asset<AnimKey_{n}> clips, Frame frame, CommandBuffer<Anim_{n}> contribs{tp})\n{{"
+    )
+    .unwrap();
+    writeln!(out, "    float len = anim_length_{n}(clips, tr.clip);").unwrap();
+    w(
+        out,
+        "    float d = frame.dt_of(tr.clock) * tr.speed;\n    float p0 = tr.time;\n    tr.time = fab_anim_advance(p0, d, len, tr.wrap);\n",
+    );
+    if ta {
+        writeln!(out, "    anim_events_{n}(clips, tr.clip, p0, d, len, tr.wrap, tr.target, ev);").unwrap();
+    }
+    w(out, "    if (clips.count(tr.clip) == 0u)\n        return;\n");
+    writeln!(out, "    Anim_{n} c;").unwrap();
+    writeln!(out, "    c.target = tr.target;\n    c.value = anim_sample_{n}(clips, tr.clip, fab_anim_local(tr.time, len, tr.wrap));")
+        .unwrap();
+    w(out, "    c.weight = tr.weight;\n    c.layer = tr.layer;\n    c.mode = tr.mode;\n    contribs.record(c);\n}\n");
+    // layered blend (spec 09 §4.3)
+    writeln!(out, "// Layered blend of contributions over `base` (spec 09 §4.3): layers in ascending `layer`; within").unwrap();
+    writeln!(out, "// a layer the ANIM_BLEND contributions' weighted average replaces the value by their total weight").unwrap();
+    writeln!(out, "// (at most 1), then ANIM_ADD ones are added (rotations: applied). Record order, never a priority.").unwrap();
+    writeln!(out, "public {ty} anim_blend_{n}({ty} base, Contributions<Anim_{n}> c)\n{{").unwrap();
+    writeln!(out, "    {ty} v = base;").unwrap();
+    w(out, "    uint cnt = c.count();\n    uint layer = 0u;\n    bool first = true;\n    while (true)\n    {\n");
+    w(out, "        bool any = false;\n        uint next = 0u;\n        for (uint k = 0u; k < cnt; ++k)\n        {\n");
+    w(out, "            uint l = c.get(k).layer;\n            if ((first || l > layer) && (!any || l < next))\n            {\n");
+    w(out, "                next = l;\n                any = true;\n            }\n        }\n        if (!any)\n            break;\n");
+    w(out, "        layer = next;\n        first = false;\n");
+    match interp {
+        Interp::Linear => {
+            writeln!(out, "        {ty} sum = Anim_{n}.zero().value;\n        {ty} add = sum;\n        float w = 0.0;").unwrap();
+            w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
+            writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
+            w(
+                out,
+                "            if (e.layer != layer)\n                continue;\n            if (e.mode == ANIM_ADD)\n                add = add + e.value * e.weight;\n",
+            );
+            w(
+                out,
+                "            else\n            {\n                sum = sum + e.value * e.weight;\n                w += e.weight;\n            }\n        }\n",
+            );
+            writeln!(out, "        if (w > 0.0)\n            v = anim_mix_{n}(v, sum * (1.0 / w), min(w, 1.0));\n        v = v + add;")
+                .unwrap();
+        }
+        Interp::Rotation => {
+            w(
+                out,
+                "        float4 sum = float4(0.0, 0.0, 0.0, 0.0);\n        float4 add = float4(0.0, 0.0, 0.0, 1.0);\n        float w = 0.0;\n",
+            );
+            w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
+            writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
+            w(out, "            if (e.layer != layer)\n                continue;\n            if (e.mode == ANIM_ADD)\n");
+            w(out, "                add = fab_quat_mul(fab_quat_slerp(float4(0.0, 0.0, 0.0, 1.0), e.value, e.weight), add);\n");
+            w(
+                out,
+                "            else\n            {\n                float4 q = e.value;\n                if (w > 0.0 && dot(q, sum) < 0.0)\n                    q = -q; // one hemisphere\n",
+            );
+            w(out, "                sum += q * e.weight;\n                w += e.weight;\n            }\n        }\n");
+            w(out, "        if (w > 0.0 && dot(sum, sum) > 0.0)\n            v = fab_quat_slerp(v, normalize(sum), min(w, 1.0));\n");
+            w(out, "        v = fab_quat_mul(add, v);\n        if (dot(v, v) > 0.0)\n            v = normalize(v);\n");
+        }
+        Interp::Step => {
+            writeln!(out, "        {ty} best = v;\n        float bw = -1.0;\n        float w = 0.0;").unwrap();
+            w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
+            writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
+            w(out, "            if (e.layer != layer || e.mode == ANIM_ADD)\n                continue; // stepped values do not add\n");
+            w(
+                out,
+                "            w += e.weight;\n            if (e.weight > bw)\n            {\n                bw = e.weight;\n                best = e.value;\n            }\n        }\n",
+            );
+            w(
+                out,
+                "        if (min(w, 1.0) >= 0.5)\n            v = best; // the heaviest contribution, once the layer weighs at least half\n",
+            );
+        }
+    }
+    w(out, "    }\n    return v;\n}\n\n");
+}
+
+/// Generated track sampler jobs (spec 09 §4.2), one per channel whose `Track_<n>` component some
+/// pattern stores. Compiled with the project's jobs.
+fn track_jobs(schema: &Schema, tracks: &[bool]) -> String {
+    let mut out = String::from("// GENERATED animation track samplers (spec 09 §4.2). Do not edit.\nimport fabric;\nimport schema;\n\n");
+    for k in 0..schema.channel_count() {
+        if !tracks[k as usize] {
+            continue;
+        }
+        let ch = schema.channel(k);
+        let (n, path, _) = channel_names(schema, k);
+        let (ep, ea) = if ch.events() { (", [PerSlot(2)] CommandBuffer<AnimEvent> events", ", events") } else { ("", "") };
+        writeln!(out, "[Job(\"anim.track.{path}\")]\n[Phase(\"{}\")]", schema.channel_phase(k)).unwrap();
+        writeln!(
+            out,
+            "void anim_track_job_{n}([Component(\"Track_{n}\")] inout Track_{n} tr, Asset<AnimKey_{n}> clips, Frame frame, [PerSlot(1)] CommandBuffer<Anim_{n}> contribs{ep})\n{{\n    anim_track_{n}(tr, clips, frame, contribs{ea});\n}}\n"
+        )
+        .unwrap();
+    }
+    out
+}
+
+/// Channels whose track component some pattern stores: they get a track sampler job, and their
+/// resolvers a track path.
+fn channel_tracks(schema: &Schema) -> Vec<bool> {
+    (0..schema.channel_count())
+        .map(|k| {
+            let t = schema.channel(k).track;
+            (1..schema.pattern_count() as u16).any(|p| schema.pattern_entry(p, t).is_some())
+        })
+        .collect()
+}
+
+/// A resolver (a job taking `Contributions<Anim_<n>>`, spec 09 §4.2) runs as two jobs that call
+/// the same function: the animator path under the job's name (the slot's `Animator_<n>` is
+/// advanced and sampled into one contribution, no routing) and, if the channel has tracks, the
+/// track path `<name>.tracks` (routed contributions, after the animator path). Other jobs pass.
+fn resolver_variants(schema: &Schema, d: JobDecl, tracks: &[bool]) -> Result<Vec<JobDecl>, String> {
+    let Some(command) = d.contributions() else { return Ok(vec![d]) };
+    let job = d.name.clone();
+    let c = schema
+        .find_component(&command)
+        .ok_or_else(|| format!("job {job}: unknown command type \"{command}\" in Contributions<{command}>"))?;
+    let k = schema.channel_of_command(c).ok_or_else(|| {
+        format!(
+            "job {job}: Contributions<{command}>: {command} is not the contribution type of an animation channel (Anim_<Component>_<field>)"
+        )
+    })?;
+    let ch = schema.channel(k);
+    let (n, _, _) = channel_names(schema, k);
+    let mut a = d.clone();
+    a.variant = Variant::Animator;
+    let animator = schema.component_name(ch.animator).to_string();
+    let mut hidden = Vec::new();
+    let mut fields = Vec::new();
+    for i in 0..schema.component(ch.animator).field_count as u32 {
+        let fd = schema.component_field(ch.animator, i);
+        let fname = schema.field_name(&fd);
+        let path = format!("{animator}.{fname}");
+        if a.columns.iter().any(|c| c.path == path) {
+            return Err(format!("job {job}: a resolver may not bind {path}; the glue advances the animator"));
+        }
+        let ty = field_type_spelling(Scalar::from_u8(fd.scalar).unwrap_or(Scalar::U32), fd.lanes);
+        a.columns.push(Column { path, ty, size: fd.size as usize, access: Access::ReadWrite, span: false });
+        fields.push((fname.to_string(), a.columns.len() - 1));
+    }
+    let param = |name: &str, dir: Direction, kind: ParamKind| Param { name: name.into(), dir, kind, hidden: true };
+    hidden.push(param("se_anim", Direction::InOut, ParamKind::Component { ty: animator, fields }));
+    hidden.push(param("se_clips", Direction::In, ParamKind::Asset { ty: schema.component_name(ch.keys).into() }));
+    let frame = match a.params.iter().find(|p| matches!(&p.kind, ParamKind::Uniform { ty } if ty == "Frame")) {
+        Some(p) => p.name.clone(),
+        None => {
+            hidden.push(param("se_frame", Direction::In, ParamKind::Uniform { ty: "Frame".into() }));
+            "se_frame".into()
+        }
+    };
+    let events = ch.events().then(|| {
+        hidden.push(param("se_me", Direction::In, ParamKind::Handle));
+        hidden.push(param("se_events", Direction::In, ParamKind::Record { command: "AnimEvent".into(), per_slot: 2 }));
+        ("se_events".to_string(), "se_me".to_string())
+    });
+    for p in &mut a.params {
+        if matches!(p.kind, ParamKind::Queue { contributions: true, .. }) {
+            p.kind = ParamKind::Animate {
+                command: command.clone(),
+                channel: n.clone(),
+                animator: "se_anim".into(),
+                clips: "se_clips".into(),
+                frame: frame.clone(),
+                events: events.clone(),
+            };
+        }
+    }
+    // hidden parameters first: the animator step reads them
+    hidden.append(&mut a.params);
+    a.params = hidden;
+    let mut out = vec![a];
+    if tracks[k as usize] {
+        let mut t = d;
+        t.name = format!("{job}.tracks");
+        t.after.push(job); // tracks layer over the animator's value
+        out.push(t);
+    }
+    Ok(out)
+}
+
+/// Every instance an animation channel reaches is covered by exactly one resolver (spec 09 §4.3):
+/// for each pattern with the channel's component, and each presence of the optional components
+/// that resolver filters name, the resolvers whose filters match. Animators reach the instances
+/// that have the channel's animator; tracks (if the channel has any) every instance with the field.
+fn check_resolvers(schema: &Schema, jobs: &[Job], tracks: &[bool]) -> Vec<String> {
+    let mut errs: Vec<String> = Vec::new();
+    for k in 0..schema.channel_count() {
+        let ch = schema.channel(k);
+        let (n, path, _) = channel_names(schema, k);
+        let rs: Vec<(&str, Vec<u32>, Vec<u32>)> = jobs
+            .iter()
+            .filter(|j| j.decl.variant == Variant::Animator && j.channel == Some(k))
+            .map(|j| (j.name(), j.required().filter(|&c| c != ch.animator).collect(), j.without.clone()))
+            .collect();
+        let mut relevant = vec![ch.comp, ch.animator];
+        for (_, r, w) in &rs {
+            for &c in r.iter().chain(w) {
+                if !relevant.contains(&c) {
+                    relevant.push(c);
+                }
+            }
+        }
+        for p in 1..schema.pattern_count() as u16 {
+            if schema.pattern_entry(p, ch.comp).is_none() {
+                continue;
+            }
+            // per relevant component: always there, never there, or optional (both cases)
+            let fixed: Vec<Option<bool>> = relevant
+                .iter()
+                .map(|&c| match schema.pattern_entry(p, c) {
+                    None => Some(false),
+                    Some(e) if e.optional() => None,
+                    Some(_) => Some(true),
+                })
+                .collect();
+            let free: Vec<usize> = (0..fixed.len()).filter(|&i| fixed[i].is_none()).collect();
+            if free.len() > 12 {
+                continue;
+            }
+            for bits in 0..1u32 << free.len() {
+                let has = |c: u32| {
+                    let i = relevant.iter().position(|&x| x == c).unwrap();
+                    fixed[i].unwrap_or_else(|| bits >> free.iter().position(|&f| f == i).unwrap() & 1 == 1)
+                };
+                if !has(ch.comp) {
+                    continue;
+                }
+                let matching: Vec<&str> =
+                    rs.iter().filter(|(_, r, w)| r.iter().all(|&c| has(c)) && !w.iter().any(|&c| has(c))).map(|r| r.0).collect();
+                let state: Vec<String> = free
+                    .iter()
+                    .filter(|&&i| relevant[i] != ch.comp)
+                    .map(|&i| format!("{} {}", if has(relevant[i]) { "with" } else { "without" }, schema.component_name(relevant[i])))
+                    .collect();
+                let state = if state.is_empty() { String::new() } else { format!(" ({})", state.join(", ")) };
+                let pname = schema.pattern_name(p);
+                let msg = if matching.len() > 1 {
+                    format!(
+                        "animation channel {path}: resolvers {} all cover pattern \"{pname}\"{state}; give them disjoint [With]/[Without] filters",
+                        matching.join(", ")
+                    )
+                } else if matching.is_empty() && (has(ch.animator) || tracks[k as usize]) {
+                    let by = if has(ch.animator) { "its animators" } else { "tracks" };
+                    format!(
+                        "animation channel {path}: no resolver covers pattern \"{pname}\"{state}, which {by} reach; add a job taking Contributions<Anim_{n}> for it"
+                    )
+                } else {
+                    continue;
+                };
+                if !errs.contains(&msg) {
+                    errs.push(msg);
+                }
+            }
+        }
+    }
+    errs
 }
 
 /// Snapshot columns of spatial domain `d` (M6a): its key field first, then every field of the
@@ -432,6 +779,18 @@ pub struct Job {
     pub world: Option<(String, u32)>,
     /// `Region_<domain>` parameters: (param, domain, snapshot column count) (M6a).
     pub regions: Vec<(String, u32, usize)>,
+    /// `Asset<T>` parameters, parallel to `decl.assets()` (A0).
+    pub assets: Vec<AssetBinding>,
+    /// Resolvers (spec 09 §4.3): the animation channel whose contributions the job combines.
+    pub channel: Option<u32>,
+}
+
+/// An `Asset<T>` parameter: the asset type and its C layout (A0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetBinding {
+    pub param: String,
+    pub asset: u32,
+    pub layout: CommandLayout,
 }
 
 impl Job {
@@ -594,12 +953,36 @@ fn resolve(schema: &Schema, mut d: JobDecl) -> Result<Job, String> {
         }
         lookups.push(LookupBinding { param, comp, field_count });
     }
-    // commands are not components: no columns, filters or lookups on them
+    // commands and assets are not components: no columns, filters or lookups on them
     for &c in column_comps.iter().chain(&with).chain(&without).chain(lookups.iter().map(|l| &l.comp)) {
         if schema.is_command(c) {
             return Err(format!("job {job}: {} is an command type; use CommandBuffer<{0}> or Commands<{0}>", schema.component_name(c)));
         }
+        if schema.is_asset(c) {
+            return Err(format!("job {job}: {} is an asset type; read it through Asset<{0}>", schema.component_name(c)));
+        }
     }
+    let mut assets = Vec::new();
+    for (param, name) in d.assets() {
+        let a = schema
+            .find_component(&name)
+            .filter(|&c| schema.is_asset(c))
+            .ok_or_else(|| format!("job {job}: Asset<{name}> {param}: {name} is not an asset type (schema `assets`)"))?;
+        if assets.iter().any(|x: &AssetBinding| x.param == param) {
+            return Err(format!("job {job}: Asset parameter {param} bound twice"));
+        }
+        assets.push(AssetBinding { param, asset: a, layout: CommandLayout::of(schema, a) });
+    }
+    let channel =
+        match d.contributions() {
+            Some(name) => {
+                let c = schema.find_component(&name).ok_or_else(|| format!("job {job}: unknown command type \"{name}\""))?;
+                Some(schema.channel_of_command(c).ok_or_else(|| {
+                    format!("job {job}: Contributions<{name}>: {name} is not the contribution type of an animation channel")
+                })?)
+            }
+            None => None,
+        };
     let command = |name: &str, param: &str, what: &str| -> Result<u32, String> {
         let c =
             schema.find_component(name).ok_or_else(|| format!("job {job}: unknown command type \"{name}\" in {what}<{name}> {param}"))?;
@@ -647,7 +1030,7 @@ fn resolve(schema: &Schema, mut d: JobDecl) -> Result<Job, String> {
     let world = d.world().map(|(param, per_slot)| {
         // largest record: header (4 words) + the largest component value
         let max = (0..schema.component_count())
-            .filter(|&c| c != CORE_GENERATION && c != CORE_PATTERN && !schema.is_command(c))
+            .filter(|&c| c != CORE_GENERATION && c != CORE_PATTERN && !schema.is_type_only(c))
             .map(|c| CommandLayout::of(schema, c).stride.div_ceil(4) as u32)
             .max()
             .unwrap_or(0);
@@ -727,7 +1110,23 @@ fn resolve(schema: &Schema, mut d: JobDecl) -> Result<Job, String> {
     if !colored.is_empty() && queue.is_some() {
         return Err(format!("job {job}: [Colored] jobs cannot take Commands<E>"));
     }
-    Ok(Job { decl: d, columns, column_comps, with, without, lookups, rw_lookups, colored, buffers, queue, changed, world, regions })
+    Ok(Job {
+        decl: d,
+        columns,
+        column_comps,
+        with,
+        without,
+        lookups,
+        rw_lookups,
+        colored,
+        buffers,
+        queue,
+        changed,
+        world,
+        regions,
+        assets,
+        channel,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -759,9 +1158,33 @@ pub struct DomainInfo {
     pub dense: u32,
 }
 
+/// An asset type of the schema (A0): the executor keeps one store per type.
+#[derive(Debug, Clone)]
+pub struct AssetInfo {
+    pub asset: u32,
+    pub name: String,
+    pub layout: CommandLayout,
+}
+
+/// An animation channel (A1): the animated field and its clip key asset type.
+#[derive(Debug, Clone)]
+pub struct ChannelInfo {
+    pub channel: u32,
+    /// `"Component.field"`.
+    pub path: String,
+    pub interp: Interp,
+    pub events: bool,
+    /// The `AnimKey_<n>` asset type and its layout.
+    pub keys: u32,
+    pub key_layout: CommandLayout,
+}
+
 #[derive(Clone)]
 pub struct JobModule {
     pub jobs: Vec<Job>,
+    /// Every asset type of the schema.
+    pub assets: Vec<AssetInfo>,
+    pub channels: Vec<ChannelInfo>,
     pub domains: Vec<DomainInfo>,
     /// (command id, name) of every command type in the schema.
     pub command_names: Vec<(u32, String)>,
@@ -790,9 +1213,17 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
             }
         }
     }
+    // animation track samplers (spec 09 §4.2) compile with the project's jobs
+    let tracks = channel_tracks(schema);
+    let mut job_files = opts.job_files.clone();
+    if tracks.iter().any(|&t| t) {
+        let p = opts.out_dir.join("anim_tracks.slang");
+        std::fs::write(&p, track_jobs(schema, &tracks)).map_err(|e| e.to_string())?;
+        job_files.push(p);
+    }
     let to_str = |p: &Path| p.to_string_lossy().into_owned();
     let search_s: Vec<String> = search.iter().map(|p| to_str(p)).collect();
-    let files_s: Vec<String> = opts.job_files.iter().map(|p| to_str(p)).collect();
+    let files_s: Vec<String> = job_files.iter().map(|p| to_str(p)).collect();
 
     let t = Instant::now();
     let decls = discover::discover(
@@ -802,14 +1233,26 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
     let mut jobs = Vec::new();
     let mut errs = Vec::new();
     for d in decls {
-        if jobs.iter().any(|j: &Job| j.decl.name == d.name) {
-            errs.push(format!("duplicate job name \"{}\"", d.name));
-            continue;
+        let variants = match resolver_variants(schema, d, &tracks) {
+            Ok(v) => v,
+            Err(e) => {
+                errs.push(e);
+                continue;
+            }
+        };
+        for d in variants {
+            if jobs.iter().any(|j: &Job| j.decl.name == d.name) {
+                errs.push(format!("duplicate job name \"{}\"", d.name));
+                continue;
+            }
+            match resolve(schema, d) {
+                Ok(j) => jobs.push(j),
+                Err(e) => errs.push(e),
+            }
         }
-        match resolve(schema, d) {
-            Ok(j) => jobs.push(j),
-            Err(e) => errs.push(e),
-        }
+    }
+    if errs.is_empty() {
+        errs = check_resolvers(schema, &jobs, &tracks);
     }
     if !errs.is_empty() {
         return Err(errs.join("\n"));
@@ -819,7 +1262,7 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
     let t = Instant::now();
     let decls: Vec<JobDecl> = jobs.iter().map(|j| j.decl.clone()).collect();
     let generated = codegen::generate(&decls, &["fabric", "schema"]);
-    let c = compile::compile(&search, &opts.job_files, &generated, &opts.out_dir, opts.cpu_features.as_deref())?;
+    let c = compile::compile(&search, &job_files, &generated, &opts.out_dir, opts.cpu_features.as_deref())?;
     let compile_ms = t.elapsed().as_secs_f64() * 1e3;
     let command_names =
         (0..schema.component_count()).filter(|&c| schema.is_command(c)).map(|c| (c, schema.component_name(c).to_string())).collect();
@@ -842,5 +1285,22 @@ pub fn build_jobs(schema: &Schema, opts: &BuildOptions) -> Result<JobModule, Str
             }
         })
         .collect();
-    Ok(JobModule { jobs, domains, command_names, dll: c.dll, entries: c.entries, reflect_ms, compile_ms })
+    let assets = (0..schema.component_count())
+        .filter(|&c| schema.is_asset(c))
+        .map(|c| AssetInfo { asset: c, name: schema.component_name(c).to_string(), layout: CommandLayout::of(schema, c) })
+        .collect();
+    let channels = (0..schema.channel_count())
+        .map(|k| {
+            let ch = schema.channel(k);
+            ChannelInfo {
+                channel: k,
+                path: channel_names(schema, k).1,
+                interp: ch.interp(),
+                events: ch.events(),
+                keys: ch.keys,
+                key_layout: CommandLayout::of(schema, ch.keys),
+            }
+        })
+        .collect();
+    Ok(JobModule { jobs, assets, channels, domains, command_names, dll: c.dll, entries: c.entries, reflect_ms, compile_ms })
 }

@@ -1,0 +1,35 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(
+    components: {
+        "Door": (fields: [
+            (name: "open", ty: F32),
+            (name: "knocks", ty: U32),
+            (name: "last", ty: U32),
+        ]),
+        "Light": (fields: [ (name: "color", ty: F32x4) ]),
+        "Widget": (fields: [ (name: "pos", ty: F32x2) ]),
+        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+        // a mock kinematic body: the physics phase moves it by its velocity
+        "Body": (fields: [ (name: "vel", ty: F32x3) ]),
+        "Spinner": (fields: [ (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]) ]),
+        "Sprite": (fields: [ (name: "frame", ty: U32) ]),
+        // reads a shared curve asset (A0)
+        "Sampler": (fields: [
+            (name: "curve", ty: U32),
+            (name: "at", ty: F32),
+            (name: "value", ty: F32),
+            (name: "keys", ty: U32),
+        ]),
+    },
+    assets: {
+        "Curve": (fields: [ (name: "t", ty: F32), (name: "v", ty: F32) ]),
+    },
+    animation: {
+        "Door.open": (interp: Linear, events: true),
+        "Light.color": (interp: Linear),
+        "Widget.pos": (interp: Linear),
+        "Transform.pos": (interp: Linear),
+        "Spinner.rot": (interp: Rotation),
+        "Sprite.frame": (interp: Step),
+    },
+)

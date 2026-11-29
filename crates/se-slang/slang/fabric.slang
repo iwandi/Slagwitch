@@ -659,3 +659,146 @@ public uint fab_cell_lower_bound(StructuredBuffer<uint4> cells, uint n, uint64_t
     }
     return lo;
 }
+
+// ---- asset blobs (spec 09 §4.4, A0) ---------------------------------------------------------------
+// Asset<T>: read-only blobs of an asset type T (schema `assets`), uploaded by the host and shared
+// by every job; addressed by id (dense per type, in upload order). Reads never leave the store:
+// an unknown id has no elements, element indices are clamped, and an empty blob reads as zero.
+public struct Asset<T>
+{
+    StructuredBuffer<T> data;     // element 0 is a zero sentinel; blobs follow
+    StructuredBuffer<uint2> index; // per id (first element, count); index[n] = (0, 0)
+    uint n;
+
+    public __init(StructuredBuffer<T> elements, StructuredBuffer<uint2> blobs, uint blob_count)
+    {
+        data = elements;
+        index = blobs;
+        n = blob_count;
+    }
+
+    // number of blobs of this type
+    public uint assets() { return n; }
+    public bool has(uint id) { return id < n; }
+    // elements of blob `id` (0 if it does not exist)
+    public uint count(uint id) { return index[min(id, n)].y; }
+    // element k of blob `id`, clamped to its last element
+    public T get(uint id, uint k)
+    {
+        uint2 e = index[min(id, n)];
+        return data[e.x + min(k, max(e.y, 1u) - 1u)];
+    }
+};
+
+// ---- animation (spec 09 §4, A1) ----------------------------------------------------------------
+// Contributions<E>: the contributions to one instance's animated value that its resolver
+// combines: the routed commands of the track path (sorted by record order), or the single
+// sample of the instance's animator. Resolvers are ordinary jobs taking this parameter; the glue
+// runs each one for both paths (spec 09 §4.2).
+public struct Contributions<E : IComponent>
+{
+    StructuredBuffer<E> ev;
+    uint first;
+    uint n;
+    E own;
+    uint single;
+
+    public __init(StructuredBuffer<E> commands, uint start, uint count)
+    {
+        ev = commands;
+        first = start;
+        n = count;
+        own = E.zero();
+        single = 0u;
+    }
+    public __init(E one)
+    {
+        first = 0u;
+        n = 1u;
+        own = one;
+        single = 1u;
+    }
+
+    public uint count() { return n; }
+    public E get(uint k) { return single != 0u ? own : ev[first + k]; }
+};
+
+// Wrap modes of animators and tracks (`wrap` field) and contribution modes (`mode` field).
+public static const uint ANIM_LOOP = 0u;
+public static const uint ANIM_CLAMP = 1u;
+public static const uint ANIM_PINGPONG = 2u;
+public static const uint ANIM_BLEND = 0u;    // weighted blend over the layers below
+public static const uint ANIM_ADD = 1u;      // added (rotations: applied) after the layer's blend
+
+// An animator's or track's `time` is its position on the clip's timeline: [0, len] (clamp),
+// [0, len) (loop) or [0, 2 len) (ping-pong, the second half played backwards).
+public float fab_anim_period(float len, uint wrap) { return wrap == ANIM_PINGPONG ? 2.0 * len : len; }
+
+// Position after moving by `d` (local time scaled by speed) from `p`.
+public float fab_anim_advance(float p, float d, float len, uint wrap)
+{
+    if (len <= 0.0)
+        return 0.0;
+    float q = p + d;
+    if (wrap == ANIM_CLAMP)
+        return clamp(q, 0.0, len);
+    float per = fab_anim_period(len, wrap);
+    q = q - floor(q / per) * per;
+    return q >= per || q < 0.0 ? 0.0 : q;
+}
+
+// Clip time at position `p`.
+public float fab_anim_local(float p, float len, uint wrap) { return wrap == ANIM_PINGPONG && p > len ? 2.0 * len - p : p; }
+
+// True if moving from position `p0` by `d` (|d| below one period) crosses the key at clip time
+// `kt`: forward (p0, p0 + d], backward [p0 + d, p0); ping-pong crosses inner keys twice per period.
+public bool fab_anim_crossed(float p0, float d, float kt, float len, uint wrap)
+{
+    if (d == 0.0 || len <= 0.0)
+        return false;
+    if (wrap == ANIM_CLAMP)
+    {
+        float p1 = clamp(p0 + d, 0.0, len);
+        return d > 0.0 ? (kt > p0 && kt <= p1) : (kt < p0 && kt >= p1);
+    }
+    float per = fab_anim_period(len, wrap);
+    float p1 = p0 + d;
+    for (uint m = 0u; m < 2u; ++m)
+    {
+        if (m == 1u && (wrap != ANIM_PINGPONG || kt >= len || kt <= 0.0))
+            break; // the turning points are crossed once
+        float k = m == 0u ? kt : 2.0 * len - kt;
+        for (int s = -1; s <= 1; ++s)
+        {
+            float x = k + float(s) * per;
+            if (d > 0.0 ? (x > p0 && x <= p1) : (x < p0 && x >= p1))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Quaternions (x, y, z, w).
+public float4 fab_quat_mul(float4 a, float4 b)
+{
+    return float4(a.w * b.x + b.w * a.x + a.y * b.z - a.z * b.y,
+                  a.w * b.y + b.w * a.y + a.z * b.x - a.x * b.z,
+                  a.w * b.z + b.w * a.z + a.x * b.y - a.y * b.x,
+                  a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+}
+
+// Shortest-arc spherical interpolation (normalized lerp when the keys are nearly equal).
+public float4 fab_quat_slerp(float4 a, float4 b, float s)
+{
+    float c = dot(a, b);
+    if (c < 0.0)
+    {
+        b = -b;
+        c = -c;
+    }
+    if (c > 0.9995)
+        return normalize(a + (b - a) * s);
+    float th = acos(c);
+    float sn = sin(th);
+    return (a * sin((1.0 - s) * th) + b * sin(s * th)) / sn;
+}
