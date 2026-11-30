@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // the devices singleton (spec 14 §6)
+    "devices": (components: ["InputDevices"], scope: Global),
+})

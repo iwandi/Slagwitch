@@ -15,6 +15,15 @@ pub struct Engine {
     /// builds alongside the project's).
     #[serde(default)]
     pub modules: Vec<String>,
+    /// Extra module search roots, relative to the project (spec 14 §3).
+    #[serde(default)]
+    pub module_paths: Vec<String>,
+    /// Module options switched on: `"<module>.<option>"`.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// The app shell (spec 14 §4): window, stepping, startup screens.
+    #[serde(default)]
+    pub app: AppCfg,
     #[serde(default)]
     pub fabric: FabricCfg,
     #[serde(default)]
@@ -23,6 +32,62 @@ pub struct Engine {
     pub slang: SlangCfg,
     #[serde(default)]
     pub debug: DebugCfg,
+}
+
+/// `engine.ron` `app` (spec 14 §4).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct AppCfg {
+    pub title: String,
+    pub size: (u32, u32),
+    /// Fixed simulation steps per second.
+    pub fixed_hz: f64,
+    /// At most this many steps per presented frame (a slow frame drops time beyond it).
+    pub max_steps: u32,
+    /// UI screens spawned at start.
+    pub screens: Vec<String>,
+    /// Frames an `--offscreen` run takes without `--frames`.
+    pub offscreen_frames: u64,
+    /// Minimum screen-space LOD size in pixels (0: always the finest level).
+    pub lod_px: Option<f32>,
+    /// Named variables (`--var name=value` overrides): `map` picks the active map.
+    pub vars: BTreeMap<String, String>,
+}
+
+/// `input/*.ron` `players`: how local devices become players (spec 10 §3, spec 14 §6), applied
+/// by the gameplay module's `player_slots` job.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct PlayersCfg {
+    /// 1: one player driven by every device; more: devices join with Enter / Start.
+    pub max: u32,
+    pub keyboard_scheme: String,
+    pub pad_scheme: String,
+    /// Players the AI keeps while fewer humans play (1: an attract mode).
+    pub ai_min: u32,
+    /// One player: frames without input before the AI takes over (0: never).
+    pub attract_after: u32,
+}
+
+impl Default for PlayersCfg {
+    fn default() -> Self {
+        PlayersCfg { max: 1, keyboard_scheme: "keyboard_mouse".into(), pad_scheme: "gamepad".into(), ai_min: 0, attract_after: 0 }
+    }
+}
+
+impl Default for AppCfg {
+    fn default() -> Self {
+        AppCfg {
+            title: "Slagwitch".into(),
+            size: (1600, 900),
+            fixed_hz: 60.0,
+            max_steps: 4,
+            screens: Vec::new(),
+            offscreen_frames: 600,
+            lod_px: None,
+            vars: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]

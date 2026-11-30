@@ -7,6 +7,7 @@
 pub mod config;
 pub mod gameplay;
 mod migrate;
+pub mod module;
 pub mod nav;
 pub mod ui;
 pub use migrate::{Migration, plan_migration};
@@ -96,8 +97,12 @@ pub struct Project {
     pub patterns: Vec<Def<PatternCfg>>,
     pub pipeline: Pipeline,
     pub pipeline_file: Option<PathBuf>,
-    /// Module directories from `engine.ron` (`modules`), resolved against the project.
+    /// Module directories from `engine.ron` (`modules`) and their requirements, dependencies first.
     pub module_dirs: Vec<PathBuf>,
+    /// The resolved modules (spec 14 §3), in `module_dirs` order.
+    pub modules: Vec<module::Module>,
+    /// The project directory.
+    pub dir: PathBuf,
     /// Gameplay config (spec 10): tuning groups, templates, startup spawns, input, relations.
     pub tuning: Vec<Def<gameplay::TuningGroupCfg>>,
     pub templates: Vec<Def<gameplay::TemplateCfg>>,
@@ -114,6 +119,19 @@ pub struct Project {
     pub strings: Vec<Def<String>>,
     /// Navigation maps (spec 13 §2).
     pub maps: Vec<Def<nav::MapCfg>>,
+}
+
+fn slang_files(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "slang")).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Field names and types equal, in order (defaults may differ).
+fn same_fields(a: &ComponentCfg, b: &ComponentCfg) -> bool {
+    a.fields.len() == b.fields.len() && a.fields.iter().zip(&b.fields).all(|(x, y)| x.name == y.name && x.ty == y.ty)
 }
 
 fn ron_files(dir: &Path) -> Vec<PathBuf> {
@@ -143,7 +161,18 @@ fn merge<T>(
 
 impl Project {
     pub fn add_schema(&mut self, s: Schema, file: Option<&Path>, errs: &mut Vec<Diagnostic>) {
-        merge(&mut self.components, "component", s.components, file, errs);
+        // a re-declared component with the same fields refines it (D14.5): its attributes win
+        let mut fresh = Vec::new();
+        for (name, def) in s.components {
+            match self.components.iter_mut().find(|d| d.name == name) {
+                Some(prev) if same_fields(&prev.def, &def) => {
+                    prev.def = def;
+                    prev.file = file.map(Path::to_path_buf);
+                }
+                _ => fresh.push((name, def)),
+            }
+        }
+        merge(&mut self.components, "component", fresh, file, errs);
         merge(&mut self.commands, "command", s.commands, file, errs);
         merge(&mut self.spatial, "spatial domain", s.spatial, file, errs);
         merge(&mut self.assets, "asset type", s.assets, file, errs);
@@ -267,6 +296,49 @@ impl Project {
             }
         }
     }
+    /// The Slang job files the project builds (spec 14 §3): every module's (with `options` and
+    /// `engine.ron` options applied), then the project's `jobs/*.slang`.
+    pub fn job_files(&self, options: &[String]) -> Vec<PathBuf> {
+        let mut opts: Vec<String> = self.engine.options.iter().chain(options).cloned().collect();
+        // the gameplay module's input jobs need the project's input actions
+        if self.input.is_some() {
+            opts.push("gameplay.input".into());
+        }
+        // and the pool release job the pooled patterns (it adds their Inactive tag)
+        if self.patterns.iter().any(|p| p.def.pool.is_some()) {
+            opts.push("gameplay.pools".into());
+        }
+        let mut v: Vec<PathBuf> = self.modules.iter().flat_map(|m| m.job_files(&opts)).collect();
+        v.extend(slang_files(&self.dir.join("jobs")));
+        v
+    }
+    /// Directories holding the modules' prelude libraries (import search paths).
+    pub fn prelude_files(&self) -> Vec<PathBuf> {
+        self.modules.iter().flat_map(|m| m.cfg.prelude.iter().map(|f| m.dir.join(f))).collect()
+    }
+    /// Whether module `name` is part of the project.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.modules.iter().any(|m| m.cfg.name == name)
+    }
+    /// Adds per spatial domain `d` the component `SpatialCell_<d>` (the instance's row-major cell
+    /// index, U64) to the domain's patterns: the generated cell job writes it in Slang, the index
+    /// build reads it (spec 14 S4). Idempotent.
+    pub fn expand_spatial(&mut self) {
+        for d in self.spatial.clone() {
+            let name = format!("SpatialCell_{}", d.name);
+            if self.components.iter().any(|c| c.name == name) {
+                continue;
+            }
+            let field = FieldCfg { name: "cell".into(), ty: FieldType::U64, default: None, migrate: None };
+            let def = ComponentCfg { fields: vec![field], aliases: Vec::new(), split: Split::Component, gpu: Gpu::None };
+            self.components.push(Def { name: name.clone(), def, file: d.file.clone() });
+            for p in &mut self.patterns {
+                if matches!(&p.def.default, Storage::Spatial { domain, .. } if *domain == d.name) && !p.def.components.contains(&name) {
+                    p.def.components.push(name.clone());
+                }
+            }
+        }
+    }
     pub fn add_patterns(&mut self, p: Patterns, file: Option<&Path>, errs: &mut Vec<Diagnostic>) {
         merge(&mut self.patterns, "pattern", p.0, file, errs);
     }
@@ -297,13 +369,10 @@ pub fn load_project(dir: &Path) -> Result<Project, Vec<Diagnostic>> {
             Err(e) => errs.push(e),
         }
     }
-    for m in &p.engine.modules {
-        let d = dir.join(m);
-        if !d.is_dir() {
-            errs.push(Diagnostic::new(p.engine_file.as_deref(), format!("module \"{m}\": no directory {}", d.display())));
-        }
-        p.module_dirs.push(d);
-    }
+    p.dir = dir.to_path_buf();
+    p.modules = module::resolve(dir, &p.engine.module_paths, &p.engine.modules, p.engine_file.as_deref(), &mut errs);
+    p.module_dirs = p.modules.iter().map(|m| m.dir.clone()).collect();
+    module::place_phases(&mut p.pipeline, &p.modules, &mut errs);
     let roots: Vec<PathBuf> = p.module_dirs.iter().cloned().chain([dir.to_path_buf()]).collect();
     for root in &roots {
         for f in ron_files(&root.join("schema")) {
@@ -348,6 +417,9 @@ pub fn load_project(dir: &Path) -> Result<Project, Vec<Diagnostic>> {
                             }
                         }
                         into.schemes.extend(x.schemes);
+                        if into.players.is_none() {
+                            into.players = x.players;
+                        }
                     }
                 },
                 Err(e) => errs.push(e),
@@ -401,6 +473,7 @@ pub fn load_project(dir: &Path) -> Result<Project, Vec<Diagnostic>> {
     }
     p.expand_animation(&mut errs);
     p.expand_gameplay(&mut errs);
+    p.expand_spatial();
     if errs.is_empty() { Ok(p) } else { Err(errs) }
 }
 

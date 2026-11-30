@@ -4,7 +4,8 @@
 Schema(
     components: {
         // a player (Player-scope singleton, §3.1, §7): slot, input source (0 none, 1 local, 2 AI,
-        // 3 remote), scheme and device of local input, team, the pawn it controls
+        // 3 remote), scheme, device of local input (0 keyboard and mouse, 1 + k gamepad k, 255 every
+        // device), team, the pawn it controls
         "Player": (fields: [
             (name: "slot", ty: U32),
             (name: "source", ty: U32),

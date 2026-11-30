@@ -1,0 +1,43 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Core components (spec 14 §4.1).
+Schema(
+    components: {
+        "Transform": (
+            fields: [
+                (name: "pos", ty: F32x3),
+                (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),    // quaternion (x, y, z, w)
+                (name: "scale", ty: F32x3, default: [1.0, 1.0, 1.0]),
+            ],
+            gpu: Mirror,
+        ),
+        // the presented view, written by the app before every step: the target size in pixels,
+        // the view-projection rows (row-major, clip = vp * world), the cursor in NDC (x right,
+        // y up) and whether the cursor is inside the window
+        "Viewport": (fields: [
+            (name: "size", ty: F32x2),
+            (name: "vp0", ty: F32x4), (name: "vp1", ty: F32x4), (name: "vp2", ty: F32x4), (name: "vp3", ty: F32x4),
+            (name: "cursor", ty: F32x2),
+            (name: "hover", ty: U32),
+        ]),
+        // clock control (spec 09 §3, spec 14 P1): each clock's time scale against its parent (clock
+        // k: lane k & 3 of scale<k / 4>) and paused clocks (bit k); the runtime applies it at the
+        // start of every frame, jobs change it with records (`clock_commit`, core_lib.slang)
+        "ClockControl": (fields: [
+            (name: "scale0", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]), (name: "scale1", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+            (name: "scale2", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]), (name: "scale3", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+            (name: "paused", ty: U32),
+        ]),
+        // engine statistics, written by the app (averages over its report window; `frame` every
+        // frame): presented frames per second, ms per simulation step, GPU ms and render CPU ms
+        // per frame, the frame counter, steps run, records dropped (overflows), ms per step of
+        // the first 16 pipeline phases (PHASE_<name>), live instances per pattern (pooled spares
+        // not counted; the first 64 patterns, 16 per field: `stats_live(e, PATTERN_<name>)`)
+        "EngineStats": (fields: [
+            (name: "fps", ty: F32), (name: "sim_ms", ty: F32), (name: "gpu_ms", ty: F32), (name: "render_ms", ty: F32),
+            (name: "frame", ty: U32), (name: "steps", ty: U32), (name: "dropped", ty: U32),
+            (name: "phase_ms", ty: Array(F32, 16)),
+            (name: "live0", ty: Array(U32, 16)), (name: "live1", ty: Array(U32, 16)),
+            (name: "live2", ty: Array(U32, 16)), (name: "live3", ty: Array(U32, 16)),
+        ]),
+    },
+)

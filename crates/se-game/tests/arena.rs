@@ -105,7 +105,7 @@ fn g3_scopes() {
 
     // a player joins: every unit scores for it through keyed AddScore commands
     let p = game.join(&mut rt, 0, 1).unwrap();
-    assert_eq!(game.player(0), Some(p));
+    assert_eq!(game.player(rt.fabric(), 0), Some(p));
     for _ in 0..5 {
         rt.run_frame(0.01).unwrap();
     }
@@ -116,17 +116,17 @@ fn g3_scopes() {
     let pawn = rt.fabric().handle(units[7]);
     rt.commands().attach(pawn, p, rel);
     rt.run_frame(0.01).unwrap();
-    assert_eq!(game.pawn(&rt, 0), Some(pawn));
+    assert_eq!(game.pawn(rt.fabric(), 0), Some(pawn));
     assert_eq!(read::<u64>(&rt, units[7], "Controlled.player"), p.0);
     rt.commands().despawn(pawn);
     rt.run_frame(0.01).unwrap();
-    assert_eq!(game.pawn(&rt, 0), None);
+    assert_eq!(game.pawn(rt.fabric(), 0), None);
     assert_eq!(read::<u64>(&rt, p.id(), "Player.pawn"), Handle::NULL.0, "the relation cleared the player's side");
 
     game.leave(&mut rt, 0).unwrap();
     rt.run_frame(0.01).unwrap();
     assert!(!rt.fabric().is_alive(p));
-    assert_eq!(game.player(0), None);
+    assert_eq!(game.player(rt.fabric(), 0), None);
 }
 
 // ---- G4: relations ------------------------------------------------------------------------------
@@ -171,7 +171,8 @@ fn g4_relations() {
     let h1 = rt.fabric().handle(u1);
     rt.commands().despawn(h0);
     rt.commands().despawn(h1);
-    rt.run_frame(0.01).unwrap();
+    let st = rt.run_frame(0.01).unwrap();
+    assert_eq!(st.orphans, 3, "the relation policy job (spec 14 P3) decided for the three items");
     assert!(owned.iter().all(|&i| rt.fabric().pattern_of(i) == se_fabric::PATTERN_NONE));
     assert!(rt.fabric().is_alive(it), "detached items outlive their former owner");
     assert_eq!(ids_of(rt.fabric(), "item").len(), 200 - 3);
@@ -195,12 +196,14 @@ fn g5_pooled_churn_leaves_unrelated_jobs_and_structure_alone() {
     let (epoch, host) = (f.stream_epoch(transform), rt.host_epoch());
     let tracked = active(rt.fabric(), "spark")[0];
     let old = rt.fabric().handle(tracked);
-    let (mut spawned, mut grown) = (0, 0);
+    let (mut spawned, mut grown, mut released) = (0, 0, 0);
     for _ in 0..50 {
         let st = rt.run_frame(0.01).unwrap();
         spawned += st.spawned;
         grown += st.pool_grown;
+        released += st.released;
     }
+    assert!(released > 0, "sparks are released by the pool release job (spec 14 P4)");
     let after = rebuilds(&rt);
     assert_eq!(spawned, 50 * 100);
     assert_eq!(grown, 0, "steady state: the pool does not grow");

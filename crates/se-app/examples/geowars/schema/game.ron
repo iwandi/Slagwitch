@@ -1,0 +1,54 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Geometry Wars demo on the gameplay foundations (spec 10): the render components by convention
+// (spec 07 §6.1), game state in scope singletons, one spatial domain for what collides or pushes.
+Schema(
+    components: {
+        "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
+        // kind: 0 ship, 1 bullet, 2 enemy, 3 shock wave; power: how hard it pushes the grid
+        "Body": (fields: [ (name: "radius", ty: F32), (name: "kind", ty: U32), (name: "power", ty: F32) ]),
+        "Ship": (fields: [ (name: "aim", ty: F32x3), (name: "cooldown", ty: F32), (name: "dead", ty: F32) ]),
+        // kind: a row of the enemy tuning table
+        "Enemy": (fields: [ (name: "kind", ty: U32), (name: "speed", ty: F32), (name: "phase", ty: F32) ]),
+        "Fade": (fields: [ (name: "max", ty: F32), (name: "color", ty: F32x4) ]),
+        "GridPoint": (fields: [ (name: "rest", ty: F32x3), (name: "vel", ty: F32x3) ]),
+        // the global singleton: game time, wave accumulator and sequence, restart flag; the best
+        // total score, the last game's total and how long its game-over banner still shows
+        "GameState": (fields: [
+            (name: "time", ty: F32), (name: "acc", ty: F32), (name: "seq", ty: U32), (name: "restart", ty: U32),
+            (name: "best", ty: U32), (name: "last_total", ty: U32), (name: "banner", ty: F32),
+        ]),
+        // a HUD widget (spec 11 §6): what it shows (HUD_* in game.slang) and for which player slot
+        // or life
+        "Hud": (fields: [ (name: "kind", ty: U32), (name: "slot", ty: U32) ]),
+        // an enemy's hit points and its health bar (relation "bar"); a bar part's enemy
+        "Health": (fields: [ (name: "hp", ty: U32), (name: "max", ty: U32), (name: "bar", ty: InstanceRef) ]),
+        "BarOf": (fields: [ (name: "enemy", ty: InstanceRef) ]),
+        // a shape generated on the GPU (spec 12 §4): shock-wave rings, written by the GPU job
+        // shock_ring (GPU-resident)
+        "Procedural": (fields: [ (name: "shape", ty: U32), (name: "segments", ty: U32), (name: "params", ty: F32x4) ], gpu: Gpu),
+        // the team singleton: shared lives, the frame of the last death (the bomb)
+        "TeamState": (fields: [ (name: "lives", ty: U32), (name: "last_death", ty: U32, default: 4294967295) ]),
+        "PlayerState": (fields: [ (name: "score", ty: U32), (name: "kills", ty: U32), (name: "mult", ty: U32, default: 1) ]),
+    },
+    commands: {
+        // a bullet (or the bomb, `by` null) hit an enemy
+        "Hit": (fields: [ (name: "target", ty: InstanceRef), (name: "by", ty: InstanceRef) ], key: "target"),
+        // points for a player; `died` resets the multiplier
+        "AddScore": (fields: [ (name: "player", ty: InstanceRef), (name: "points", ty: U32), (name: "died", ty: U32) ], key: "player"),
+        "LoseLife": (fields: [ (name: "team", ty: InstanceRef) ], key: "team"),
+    },
+    relations: {
+        // an enemy's health bar (a world-anchored UI root) goes with the enemy
+        "bar": (child: "UiWorld.target", parent_one: "Health.bar", on_parent_despawn: Despawn),
+    },
+    spatial: {
+        "arena": (
+            dims: 3,
+            bounds: (min: (-48.0, -8.0, -32.0), max: (48.0, 8.0, 32.0)),
+            cell_size: 4,
+            key: "Transform.pos",
+            split_at: 256,
+            merge_threshold: 0.25,
+        ),
+    },
+)

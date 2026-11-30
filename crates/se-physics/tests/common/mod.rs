@@ -22,7 +22,7 @@ pub fn module(test: &str) -> JobModule {
     let f = fabric();
     let opts = BuildOptions {
         out_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("se-physics").join(test),
-        job_files: vec![se_physics::job_file(), data().join("jobs/probes.slang"), data().join("jobs/characters.slang")],
+        job_files: [se_physics::job_files(), vec![data().join("jobs/probes.slang"), data().join("jobs/characters.slang")]].concat(),
         cpu_features: host_cpu_features(),
     };
     build_jobs(&f.schema(), &opts).unwrap_or_else(|e| panic!("build_jobs:\n{e}"))
@@ -30,13 +30,7 @@ pub fn module(test: &str) -> JobModule {
 
 pub fn runtime(m: &JobModule, f: Fabric, threads: usize) -> Runtime {
     let p = se_schema::load_project(&data()).unwrap().pipeline;
-    let mut ex = Executor::load(m.clone()).unwrap();
-    se_physics::configure(&mut ex, [0.0, -10.0, 0.0], 1.0, 100.0).unwrap();
-    for job in ["probe", "walk"] {
-        let j = ex.job_id(job).unwrap();
-        ex.set_uniform(j, "max_radius", 1.0f32).unwrap();
-        ex.set_uniform(j, "max_static_radius", 100.0f32).unwrap();
-    }
+    let ex = Executor::load(m.clone()).unwrap();
     let opts = SolveOptions {
         phases: p.phases,
         repeat: p.repeat.into_iter().collect(),
@@ -44,7 +38,10 @@ pub fn runtime(m: &JobModule, f: Fabric, threads: usize) -> Runtime {
         phase_clocks: p.phase_clocks.into_iter().collect(),
         ..Default::default()
     };
-    Runtime::new(f, ex, &opts, RuntimeConfig { threads, reserve: 0, pin: false }).unwrap_or_else(|e| panic!("{}", e.join("\n")))
+    let mut rt =
+        Runtime::new(f, ex, &opts, RuntimeConfig { threads, reserve: 0, pin: false }).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+    se_physics::configure(&mut rt, [0.0, -10.0, 0.0], 1.0, 100.0).unwrap();
+    rt
 }
 
 /// Spawns bodies of `pattern` and sets them up.

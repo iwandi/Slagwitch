@@ -1,0 +1,86 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// A ragdoll prefab (spec 14 K4; the layout of se_physics::ragdoll): eleven boxes on the dynamic
+// pattern, cone-limited ball joints at the waist, neck, shoulders and hips, limited hinges at the
+// elbows and knees; joined bodies list each other (JointEdges: they do not collide). The root is
+// the pelvis, its feet 1 m below; mass comes from the physics module's body setup jobs.
+Templates({
+    "rd_torso": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.18, 0.25, 0.1), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.36, 0.5, 0.2),
+    }),
+    "rd_head": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.1, 0.1, 0.1), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.2, 0.2, 0.2),
+    }),
+    "rd_upper_arm_l": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.06, 0.15, 0.06), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.12, 0.3, 0.12),
+    }),
+    "rd_lower_arm_l": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.05, 0.15, 0.05), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.1, 0.3, 0.1),
+    }),
+    "rd_upper_leg_l": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.07, 0.2, 0.07), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.14, 0.4, 0.14),
+    }),
+    "rd_lower_leg_l": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.06, 0.2, 0.06), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.12, 0.4, 0.12),
+    }),
+    "rd_upper_arm_r": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.06, 0.15, 0.06), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.12, 0.3, 0.12),
+    }),
+    "rd_lower_arm_r": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.05, 0.15, 0.05), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.1, 0.3, 0.1),
+    }),
+    "rd_upper_leg_r": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.07, 0.2, 0.07), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.14, 0.4, 0.14),
+    }),
+    "rd_lower_leg_r": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.06, 0.2, 0.06), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.12, 0.4, 0.12),
+    }),
+    "rd_ball": (pattern: "joint", values: { "Joint.kind": 0, "Joint.flags": 8 }),
+    "rd_hinge": (pattern: "joint", values: { "Joint.kind": 1, "Joint.flags": 1 }),
+    "ragdoll": (pattern: "dynamic", values: {
+        "Collider.shape": 1, "Collider.extent": (0.15, 0.1, 0.1), "Collider.friction": 0.7, "Collider.density": 1000.0,
+        "Renderable.mesh": 0, "Transform.scale": (0.3, 0.2, 0.2),
+    },
+     lists: { "JointEdges.other": ["torso", "upper_leg_l", "upper_leg_r"] },
+     parts: {
+        "torso": (template: "rd_torso", offset: (0.0, 0.35, 0.0), lists: { "JointEdges.other": ["root", "head", "upper_arm_l", "upper_arm_r"] }),
+        "head": (template: "rd_head", offset: (0.0, 0.72, 0.0), lists: { "JointEdges.other": ["torso"] }),
+        "upper_arm_l": (template: "rd_upper_arm_l", offset: (-0.26, 0.43, 0.0), lists: { "JointEdges.other": ["torso", "lower_arm_l"] }),
+        "lower_arm_l": (template: "rd_lower_arm_l", offset: (-0.26, 0.13, 0.0), lists: { "JointEdges.other": ["upper_arm_l"] }),
+        "upper_leg_l": (template: "rd_upper_leg_l", offset: (-0.09, -0.3, 0.0), lists: { "JointEdges.other": ["root", "lower_leg_l"] }),
+        "lower_leg_l": (template: "rd_lower_leg_l", offset: (-0.09, -0.7, 0.0), lists: { "JointEdges.other": ["upper_leg_l"] }),
+        "upper_arm_r": (template: "rd_upper_arm_r", offset: (0.26, 0.43, 0.0), lists: { "JointEdges.other": ["torso", "lower_arm_r"] }),
+        "lower_arm_r": (template: "rd_lower_arm_r", offset: (0.26, 0.13, 0.0), lists: { "JointEdges.other": ["upper_arm_r"] }),
+        "upper_leg_r": (template: "rd_upper_leg_r", offset: (0.09, -0.3, 0.0), lists: { "JointEdges.other": ["root", "lower_leg_r"] }),
+        "lower_leg_r": (template: "rd_lower_leg_r", offset: (0.09, -0.7, 0.0), lists: { "JointEdges.other": ["upper_leg_r"] }),
+        "waist": (template: "rd_ball", refs: { "JointPair.a": "root", "JointPair.b": "torso" },
+            values: { "Joint.frame_a_pos": (0.0, 0.1, 0.0), "Joint.frame_b_pos": (0.0, -0.25, 0.0), "Joint.frame_a_rot": (-0.707107, 0.0, 0.0, 0.707107), "Joint.frame_b_rot": (-0.707107, 0.0, 0.0, 0.707107), "Joint.cone": 0.4 }),
+        "neck": (template: "rd_ball", refs: { "JointPair.a": "torso", "JointPair.b": "head" },
+            values: { "Joint.frame_a_pos": (0.0, 0.27, 0.0), "Joint.frame_b_pos": (0.0, -0.1, 0.0), "Joint.frame_a_rot": (-0.707107, 0.0, 0.0, 0.707107), "Joint.frame_b_rot": (-0.707107, 0.0, 0.0, 0.707107), "Joint.cone": 0.5 }),
+        "shoulder_l": (template: "rd_ball", refs: { "JointPair.a": "torso", "JointPair.b": "upper_arm_l" },
+            values: { "Joint.frame_a_pos": (-0.26, 0.23, 0.0), "Joint.frame_b_pos": (0.0, 0.15, 0.0), "Joint.frame_a_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.frame_b_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.cone": 1.2 }),
+        "elbow_l": (template: "rd_hinge", refs: { "JointPair.a": "upper_arm_l", "JointPair.b": "lower_arm_l" },
+            values: { "Joint.frame_a_pos": (0.0, -0.15, 0.0), "Joint.frame_b_pos": (0.0, 0.15, 0.0), "Joint.frame_a_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.frame_b_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.lower": -2.3, "Joint.upper": 0.0 }),
+        "hip_l": (template: "rd_ball", refs: { "JointPair.a": "root", "JointPair.b": "upper_leg_l" },
+            values: { "Joint.frame_a_pos": (-0.09, -0.1, 0.0), "Joint.frame_b_pos": (0.0, 0.2, 0.0), "Joint.frame_a_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.frame_b_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.cone": 0.9 }),
+        "knee_l": (template: "rd_hinge", refs: { "JointPair.a": "upper_leg_l", "JointPair.b": "lower_leg_l" },
+            values: { "Joint.frame_a_pos": (0.0, -0.2, 0.0), "Joint.frame_b_pos": (0.0, 0.2, 0.0), "Joint.frame_a_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.frame_b_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.lower": 0.0, "Joint.upper": 2.3 }),
+        "shoulder_r": (template: "rd_ball", refs: { "JointPair.a": "torso", "JointPair.b": "upper_arm_r" },
+            values: { "Joint.frame_a_pos": (0.26, 0.23, 0.0), "Joint.frame_b_pos": (0.0, 0.15, 0.0), "Joint.frame_a_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.frame_b_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.cone": 1.2 }),
+        "elbow_r": (template: "rd_hinge", refs: { "JointPair.a": "upper_arm_r", "JointPair.b": "lower_arm_r" },
+            values: { "Joint.frame_a_pos": (0.0, -0.15, 0.0), "Joint.frame_b_pos": (0.0, 0.15, 0.0), "Joint.frame_a_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.frame_b_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.lower": -2.3, "Joint.upper": 0.0 }),
+        "hip_r": (template: "rd_ball", refs: { "JointPair.a": "root", "JointPair.b": "upper_leg_r" },
+            values: { "Joint.frame_a_pos": (0.09, -0.1, 0.0), "Joint.frame_b_pos": (0.0, 0.2, 0.0), "Joint.frame_a_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.frame_b_rot": (0.707107, 0.0, 0.0, 0.707107), "Joint.cone": 0.9 }),
+        "knee_r": (template: "rd_hinge", refs: { "JointPair.a": "upper_leg_r", "JointPair.b": "lower_leg_r" },
+            values: { "Joint.frame_a_pos": (0.0, -0.2, 0.0), "Joint.frame_b_pos": (0.0, 0.2, 0.0), "Joint.frame_a_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.frame_b_rot": (0.0, 0.707107, 0.0, 0.707107), "Joint.lower": 0.0, "Joint.upper": 2.3 }),
+     }),
+})

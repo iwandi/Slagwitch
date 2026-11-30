@@ -1,0 +1,9 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The physics test scene as a module (spec 14 §3): its bodies, probes and characters, for the
+// physics demo (examples/physics_demo). The tests load this directory as a project instead.
+Module(
+    name: "physics_stack",
+    requires: ["physics", "render"],
+    jobs: ["jobs/probes.slang", "jobs/characters.slang"],
+    phases: [ (name: "probe", place: Last) ],
+)

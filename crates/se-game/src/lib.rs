@@ -14,14 +14,13 @@
 //!
 //! Order of use: `Game::load` → `Fabric::create` → store meshes and `name_asset` → `prepare_fabric`
 //! → `build_jobs` (with `prelude()` and `job_files()`) → `prepare_jobs` → `Runtime::new` → `install`.
-pub mod players;
+pub mod input;
 
-use se_exec::JobId;
 use se_exec::game::{GameTables, PoolSpec, Relation, Template};
 use se_exec::runtime::Runtime;
 use se_fabric::{Fabric, FieldRef, Handle, Scalar};
 use se_schema::gameplay::{DespawnPolicy, Gameplay, InitGen, ScopeCfg, TuningGroup, Value};
-use se_slang::{JobModule, ParamKind};
+use se_slang::JobModule;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -36,7 +35,7 @@ pub fn module_dir() -> PathBuf {
 
 /// The gameplay module's job files (`lifetime_tick`, phase `lifetime`).
 pub fn module_jobs() -> Vec<PathBuf> {
-    vec![module_dir().join("jobs/gameplay.slang")]
+    ["jobs/gameplay.slang", "jobs/players.slang", "jobs/relations.slang"].iter().map(|f| module_dir().join(f)).collect()
 }
 
 /// Encodes a config value as one element of field `fr` (C layout).
@@ -99,6 +98,32 @@ fn tuning_bytes(f: &Fabric, g: &TuningGroup) -> Result<(u32, Vec<u8>), String> {
     Ok((c, bytes))
 }
 
+/// Templates and pooled patterns' inactive values as fabric data (spec 14 P4): blob t of
+/// `TemplateValue` is template t, blob p of `PoolValue` is pattern p's inactive state (empty when
+/// not pooled). Returns the `TemplateValue` type, None without the gameplay module's assets.
+fn upload_values(rt: &mut Runtime, t: &GameTables) -> Result<Option<u32>, String> {
+    let s = rt.fabric().schema();
+    let (Some(tv), Some(pv)) = (s.find_component("TemplateValue"), s.find_component("PoolValue")) else { return Ok(None) };
+    let npat = s.pattern_count() as usize;
+    let mut blobs: Vec<(u32, u32, Vec<u8>)> = t.templates.iter().enumerate().map(|(k, tp)| (tv, k as u32, tp.rows())).collect();
+    for p in 0..npat {
+        let rows = match t.pools.get(p).and_then(Option::as_ref) {
+            Some(spec) => spec.inactive.rows(),
+            None => se_exec::game::Template::default().rows(),
+        };
+        blobs.push((pv, p as u32, rows));
+    }
+    for (c, k, b) in blobs {
+        let e = |e: se_exec::ExecError| format!("template values: {e:?}");
+        if rt.fabric().asset_count(c) <= k {
+            rt.add_asset(c, &b).map_err(e)?;
+        } else {
+            rt.update_asset(c, k, &b).map_err(e)?;
+        }
+    }
+    Ok(Some(tv))
+}
+
 /// Deterministic generator for startup values (05 §8).
 struct Rng(u64);
 impl Rng {
@@ -128,27 +153,21 @@ impl Overrides<'_> {
 }
 
 /// A scope table as the `ScopeTable` uniform (fabric.slang): 8 handles, count, slot mask.
-fn table_bytes(h: &[Handle], n: u32, mask: u32) -> [u8; 72] {
-    let mut b = [0u8; 72];
-    for k in 0..8 {
-        let v = h.get(k).copied().unwrap_or(Handle::NULL).0;
-        b[k * 8..k * 8 + 8].copy_from_slice(&v.to_ne_bytes());
-    }
-    b[64..68].copy_from_slice(&n.to_ne_bytes());
-    b[68..72].copy_from_slice(&mask.to_ne_bytes());
-    b
-}
-
 /// The gameplay state of one running project.
 pub struct Game {
     pub gameplay: Gameplay,
     names: BTreeMap<String, u32>,
+    /// Named values module hosts publish for templates and map exports (`"map:..."` and others).
+    values: BTreeMap<String, Value>,
+    /// The map `map` startup spawns and map tuning exports use (spec 14 §9 K3).
+    active_map: Option<String>,
     /// (asset type, group index) of each uploaded tuning blob.
     tuning_assets: Vec<u32>,
-    global: Option<Handle>,
+    /// Global singletons (one per `scope: Global` pattern, spec 14 §4.1), in pattern order.
+    globals: Vec<(u16, Handle)>,
     teams: Vec<Handle>,
-    players: [Handle; 8],
-    player_mask: u32,
+    /// The gameplay module's player table singleton (`PlayerSlots`).
+    table: Option<Handle>,
     /// The Player-scope pattern and its template.
     player_pattern: Option<(u16, Option<usize>)>,
 }
@@ -158,11 +177,12 @@ impl Game {
         Game {
             gameplay,
             names: BTreeMap::new(),
+            values: BTreeMap::new(),
+            active_map: None,
             tuning_assets: Vec::new(),
-            global: None,
+            globals: Vec::new(),
             teams: Vec::new(),
-            players: [Handle::NULL; 8],
-            player_mask: 0,
+            table: None,
             player_pattern: None,
         }
     }
@@ -183,9 +203,89 @@ impl Game {
         self.names.insert(name.into(), id);
     }
 
+    /// Publishes a named value: a template or map export reference equal to `name` resolves to it.
+    pub fn name_value(&mut self, name: &str, v: Value) {
+        self.values.insert(name.into(), v);
+    }
+
+    /// The active map: `map` startup spawns without a name use it, and its `tuning` exports are
+    /// applied by `prepare_fabric`. Default: the first map by name.
+    pub fn set_active_map(&mut self, name: &str) -> Result<(), String> {
+        if !self.gameplay.maps.iter().any(|m| m.0 == name) {
+            return Err(format!("no map \"{name}\" (maps/*.ron)"));
+        }
+        self.active_map = Some(name.into());
+        Ok(())
+    }
+
+    /// The active map's name and config.
+    pub fn active_map(&self) -> Option<(&str, &se_schema::nav::MapCfg)> {
+        match &self.active_map {
+            Some(n) => self.gameplay.maps.iter().find(|m| &m.0 == n),
+            None => self.gameplay.maps.iter().min_by(|a, b| a.0.cmp(&b.0)),
+        }
+        .map(|(n, m)| (n.as_str(), m))
+    }
+
+    /// Sets a tuning value before `prepare_fabric` (no runtime yet): `"group.field"` or
+    /// `"table.row.field"`. Returns the group's index.
+    pub fn override_tuning(&mut self, path: &str, v: Value) -> Result<usize, String> {
+        let parts: Vec<&str> = path.split('.').collect();
+        let (g, row, field) = match parts.as_slice() {
+            [g, f] => (*g, None, *f),
+            [g, r, f] => (*g, Some(*r), *f),
+            _ => return Err(format!("tuning path {path}: group.field or table.row.field")),
+        };
+        let gi = self.gameplay.tuning.iter().position(|x| x.name == g).ok_or_else(|| format!("no tuning group {g}"))?;
+        let grp = &mut self.gameplay.tuning[gi];
+        let k = grp.field(field).ok_or_else(|| format!("tuning {g}: no field {field}"))?;
+        let r = match row {
+            Some(r) => grp.row(r).ok_or_else(|| format!("tuning {g}: no row {r}"))?,
+            None => 0,
+        };
+        // keep the field's type: an integer for a float field and a whole float for an integer one
+        let v = match (&grp.rows[r].1[k], v) {
+            (Value::Float(_), Value::Int(i)) => Value::Float(i as f64),
+            (Value::Int(_), Value::Float(x)) if x.fract() == 0.0 => Value::Int(x as i64),
+            (_, v) => v,
+        };
+        grp.rows[r].1[k] = v;
+        Ok(gi)
+    }
+
+    /// A map export (`MapCfg::tuning`): `"cell:<c>.<k>"`, `"count:<c>"` or a template reference.
+    fn map_value(&self, map: &se_schema::nav::MapCfg, expr: &str) -> Result<Value, String> {
+        if let Some(rest) = expr.strip_prefix("cell:") {
+            let (c, k) = rest.split_once('.').ok_or_else(|| format!("\"{expr}\": cell:<char>.<k>"))?;
+            let ch = c.chars().next().ok_or_else(|| format!("\"{expr}\": no character"))?;
+            let cells = map.cells_of(ch);
+            let k: usize = k.parse().map_err(|_| format!("\"{expr}\": bad index"))?;
+            let &(x, r) = cells.get(k.min(cells.len().saturating_sub(1))).ok_or_else(|| format!("\"{expr}\": no cell '{ch}'"))?;
+            return Ok(Value::List(map.center(x, r).iter().map(|&v| v as f64).collect()));
+        }
+        if let Some(c) = expr.strip_prefix("count:") {
+            let ch = c.chars().next().ok_or_else(|| format!("\"{expr}\": no character"))?;
+            return Ok(Value::Int(map.cells_of(ch).len() as i64));
+        }
+        self.resolve(&Value::Text(expr.into()))
+    }
+
     // ---- setup ------------------------------------------------------------------------------------
     /// Uploads the tuning blobs (before `Runtime::new`): blob 0 of each group's asset type.
     pub fn prepare_fabric(&mut self, f: &mut Fabric) -> Result<(), String> {
+        if let Some((name, map)) = self.active_map() {
+            let name = name.to_string();
+            let exports: Vec<(String, Value)> = map
+                .tuning
+                .iter()
+                .map(|(path, expr)| self.map_value(map, expr).map(|v| (path.clone(), v)).map_err(|e| format!("map {name}: {e}")))
+                .collect::<Result<_, _>>()?;
+            for (path, v) in exports {
+                self.override_tuning(&path, v).map_err(|e| format!("map {name}: {e}"))?;
+            }
+        }
+        self.prepare_input(f)?;
+        self.prepare_relations(f)?;
         self.tuning_assets.clear();
         for g in &self.gameplay.tuning {
             let (c, bytes) = tuning_bytes(f, g)?;
@@ -195,6 +295,82 @@ impl Game {
                 f.set_asset(c, 0, &bytes).map_err(|e| format!("tuning {}: {e:?}", g.name))?;
             }
             self.tuning_assets.push(c);
+        }
+        Ok(())
+    }
+
+    /// The input binding table and rules (spec 14 §6), when the project has input actions and the
+    /// gameplay module's input asset types.
+    fn prepare_input(&self, f: &mut Fabric) -> Result<(), String> {
+        for (c, b) in self.input_assets(f)? {
+            if f.asset_count(c) == 0 {
+                f.add_asset(c, &b).map_err(|e| format!("input assets: {e:?}"))?;
+            } else {
+                f.set_asset(c, 0, &b).map_err(|e| format!("input assets: {e:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// (asset type, blob 0) of the binding table and the rules; none without input.
+    fn input_assets(&self, f: &Fabric) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        let s = f.schema();
+        let (Some(input), Some(tb), Some(tr)) = (&self.gameplay.input, s.find_component("InputBinding"), s.find_component("InputRules"))
+        else {
+            return Ok(Vec::new());
+        };
+        let (recs, rules) = input::compile(input)?;
+        if s.c_stride(tb) != size_of::<input::BindingRecord>() || s.c_stride(tr) != size_of::<input::RulesRecord>() {
+            return Err("InputBinding / InputRules do not match se-game's records".into());
+        }
+        let mut bytes = Vec::with_capacity(recs.len().max(1) * size_of::<input::BindingRecord>());
+        for r in recs.iter().chain(recs.is_empty().then_some(&input::BindingRecord::default())) {
+            for w in [r.scheme, r.action, r.kind, r.code[0], r.code[1], r.code[2], r.code[3], r.param.to_bits()] {
+                bytes.extend(w.to_ne_bytes());
+            }
+        }
+        let rb: Vec<u8> = [
+            rules.bindings,
+            rules.max,
+            rules.ai_min,
+            rules.attract_after,
+            rules.kbm_scheme,
+            rules.pad_scheme,
+            rules.join_key,
+            rules.leave_key,
+            rules.join_pad,
+            rules.leave_pad,
+        ]
+        .iter()
+        .flat_map(|w| w.to_ne_bytes())
+        .collect();
+        Ok(vec![(tb, bytes), (tr, rb)])
+    }
+
+    /// The relation policy table (spec 14 P3): per relation its child field and cascade flag.
+    fn prepare_relations(&self, f: &mut Fabric) -> Result<(), String> {
+        let Some(c) = f.schema().find_component("RelationPolicy").filter(|_| !self.gameplay.relations.is_empty()) else { return Ok(()) };
+        let mut b = Vec::new();
+        for (name, r) in &self.gameplay.relations {
+            let fr = f.field(&r.child).ok_or_else(|| format!("relation {name}: no field {}", r.child))?;
+            b.extend(((fr.comp << 16) | fr.index as u32).to_ne_bytes());
+            b.extend((matches!(r.on_parent_despawn, DespawnPolicy::Despawn) as u32).to_ne_bytes());
+        }
+        if f.asset_count(c) == 0 {
+            f.add_asset(c, &b).map_err(|e| format!("relation policy: {e:?}"))?;
+        } else {
+            f.set_asset(c, 0, &b).map_err(|e| format!("relation policy: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Changes how local devices become players while the game runs (the `player_slots` job
+    /// reads it next frame); `None`: players join from the host only.
+    pub fn set_players(&mut self, rt: &mut Runtime, players: Option<se_schema::config::PlayersCfg>) -> Result<(), String> {
+        let input = self.gameplay.input.as_mut().ok_or("no input/*.ron in the project")?;
+        input.players = players;
+        for (c, b) in self.input_assets(rt.fabric())? {
+            rt.update_asset(c, 0, &b).map_err(|e| format!("{e:?}"))?;
         }
         Ok(())
     }
@@ -293,6 +469,9 @@ impl Game {
         if t == "null" {
             return Ok(v.clone());
         }
+        if let Some(v) = self.values.get(t) {
+            return Ok(v.clone());
+        }
         let (kind, path) = t.split_once(':').ok_or_else(|| format!("\"{t}\": expected tuning:, row: or asset:"))?;
         let parts: Vec<&str> = path.split('.').collect();
         let group = |n: &str| self.gameplay.tuning_group(n).ok_or_else(|| format!("\"{t}\": no tuning group {n}"));
@@ -323,10 +502,11 @@ impl Game {
     /// Installs everything in the runtime: tables, pools (prewarmed), reservations, the global and
     /// team singletons, startup spawns, scope tables.
     pub fn install(&mut self, rt: &mut Runtime) -> Result<(), String> {
-        let tables = self.tables(rt.fabric())?;
+        let mut tables = self.tables(rt.fabric())?;
         if let Some(c) = tables.inactive {
             rt.executor_mut().exclude_from_indexes(c);
         }
+        tables.template_values = upload_values(rt, &tables)?;
         rt.set_game(tables);
         let s = rt.fabric().schema();
         let find = |n: &str| s.find_pattern(n).ok_or_else(|| format!("no pattern {n}"));
@@ -381,7 +561,7 @@ impl Game {
             let id = self.spawn_one(rt, p, t)?;
             let h = rt.fabric().handle(id);
             match team {
-                None => self.global = Some(h),
+                None => self.globals.push((p, h)),
                 Some(k) => {
                     if let Some(fr) = team_field {
                         rt.fabric_mut().write(id, fr, k);
@@ -390,6 +570,7 @@ impl Game {
                 }
             }
         }
+        self.table = self.global_of(rt.fabric(), "PlayerSlots");
         for k in 0..self.gameplay.startup.len() {
             let sp = self.gameplay.startup[k].clone();
             self.startup(rt, &sp)?;
@@ -414,7 +595,29 @@ impl Game {
             InitGen::Grid { dims, .. } => Some(dims.nums().iter().map(|&d| d.max(1.0) as u32).product::<u32>()),
             _ => None,
         });
-        let n = sp.count.or(grid).ok_or("startup spawn: count missing")?;
+        let cells: Vec<[f32; 3]> = match &sp.map {
+            Some(ms) => {
+                let map = match &ms.name {
+                    Some(n) => self.gameplay.maps.iter().find(|m| &m.0 == n).map(|m| &m.1),
+                    None => self.active_map().map(|m| m.1),
+                }
+                .ok_or("startup map spawn: no such map (maps/*.ron)")?;
+                let mut v = Vec::new();
+                for r in 0..map.height() {
+                    for x in 0..map.width() {
+                        if ms.chars.contains(map.at(x, r)) {
+                            v.push(map.center(x, r));
+                        }
+                    }
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+        let n = if sp.map.is_some() { cells.len() as u32 } else { sp.count.or(grid).ok_or("startup spawn: count missing")? };
+        if n == 0 {
+            return Ok(());
+        }
         let (p, tp) = match (&sp.template, &sp.pattern) {
             (Some(t), None) => {
                 let tp = self.template(rt.fabric(), t)?;
@@ -448,6 +651,11 @@ impl Game {
                             break Value::List(center.iter().zip(&d).map(|(c, x)| c + x * radius).collect());
                         }
                     },
+                    InitGen::MapCell { offset } => {
+                        let c = cells.get(k).ok_or("startup: MapCell needs a map spawn")?;
+                        let o = offset.as_ref().map(|o| o.nums()).unwrap_or_default();
+                        Value::List((0..3).map(|a| c[a] as f64 + o.get(a).copied().unwrap_or(0.0)).collect())
+                    }
                     InitGen::Grid { origin, spacing, dims } => {
                         let (origin, spacing, dims) = (origin.nums(), spacing.nums(), dims.nums());
                         let dims: Vec<u32> = dims.iter().map(|&d| d.max(1.0) as u32).collect();
@@ -469,6 +677,14 @@ impl Game {
                 se_exec::game::write_bytes(f, id, *fr, &b);
             }
         }
+        // prefab parts (spec 14 K4) around every spawned root
+        if let Some(t) =
+            sp.template.as_deref().filter(|t| self.gameplay.template(t).is_some_and(|k| !self.gameplay.templates[k].1.parts.is_empty()))
+        {
+            for id in ids {
+                self.expand_prefab(rt, t, id, &mut |_, _| {})?;
+            }
+        }
         Ok(())
     }
 
@@ -487,6 +703,85 @@ impl Game {
         Ok(ids)
     }
 
+    /// Spawns prefab `name` now (between frames, spec 14 K4): its root template at `pos` (if
+    /// given), then its parts at the root's position plus their offsets, then their links: refs
+    /// (InstanceRef fields naming other parts), list pushes and relations. `each` sees every
+    /// spawned instance by part name (`"root"` first) for overrides. Returns the handles by name.
+    pub fn spawn_prefab(
+        &self,
+        rt: &mut Runtime,
+        name: &str,
+        pos: Option<[f32; 3]>,
+        mut each: impl FnMut(&str, &mut Overrides),
+    ) -> Result<Vec<(String, Handle)>, String> {
+        let root = self.spawn(rt, name, 1, |_, o| {
+            if let Some(p) = pos {
+                o.set("Transform.pos", p);
+            }
+            each("root", o);
+        })?[0];
+        self.expand_prefab(rt, name, root, &mut each)
+    }
+
+    /// Spawns the parts of prefab `name` around the spawned root `root` and links them.
+    fn expand_prefab(
+        &self,
+        rt: &mut Runtime,
+        name: &str,
+        root: u32,
+        each: &mut dyn FnMut(&str, &mut Overrides),
+    ) -> Result<Vec<(String, Handle)>, String> {
+        let cfg = &self.gameplay.templates[self.gameplay.template(name).ok_or_else(|| format!("no template {name}"))?].1;
+        let pos_f = rt.fabric().field("Transform.pos");
+        let origin: [f32; 3] = pos_f.and_then(|fr| rt.fabric().read(root, fr)).unwrap_or([0.0; 3]);
+        let mut out = vec![("root".to_string(), rt.fabric().handle(root))];
+        for (part, pc) in &cfg.parts {
+            let t =
+                self.gameplay.template(&pc.template).ok_or_else(|| format!("prefab {name}, part {part}: no template {}", pc.template))?;
+            let tp = self.template(rt.fabric(), &self.gameplay.templates[t].0)?;
+            let p = rt.fabric().schema().find_pattern(&self.gameplay.templates[t].1.pattern).unwrap_or(tp.pattern);
+            let values = self.values_template(rt.fabric(), p, &pc.values, None).map_err(|e| format!("prefab {name}, part {part}: {e}"))?;
+            let f = rt.fabric_mut();
+            let mut ids = Vec::new();
+            f.spawn(p, 1, |r| ids.extend(r)).map_err(|e| format!("{e:?}"))?;
+            let id = ids[0];
+            tp.apply(f, id);
+            values.apply(f, id);
+            if let (Some(off), Some(fr)) = (&pc.offset, pos_f) {
+                let o = off.nums();
+                let at: [f32; 3] = std::array::from_fn(|a| origin[a] + o.get(a).copied().unwrap_or(0.0) as f32);
+                f.write(id, fr, at);
+            }
+            each(part, &mut Overrides { f, id });
+            out.push((part.clone(), f.handle(id)));
+        }
+        let find = |n: &str| out.iter().find(|x| x.0 == n).map(|x| x.1).ok_or_else(|| format!("prefab {name}: no part {n}"));
+        let links = std::iter::once(("root", &cfg.refs, &cfg.lists, None))
+            .chain(cfg.parts.iter().map(|(n, pc)| (n.as_str(), &pc.refs, &pc.lists, pc.relation.as_deref())));
+        for (part, refs, lists, relation) in links {
+            let me = find(part)?;
+            for (path, target) in refs {
+                let fr = rt.fabric().field(path).ok_or_else(|| format!("prefab {name}, part {part}: no field {path}"))?;
+                let h = find(target)?;
+                rt.write(me.id(), fr, h.0);
+            }
+            for (path, targets) in lists {
+                let fr = rt.fabric().field(path).ok_or_else(|| format!("prefab {name}, part {part}: no field {path}"))?;
+                for target in targets {
+                    let h = find(target)?;
+                    let k = rt.fabric_mut().list_push(me.id(), fr.comp).map_err(|e| format!("{e:?}"))?;
+                    let k = k.ok_or_else(|| format!("prefab {name}, part {part}: {path} is not a list of this part"))?;
+                    rt.write_at(me.id(), fr, k, h.0);
+                }
+            }
+            if let Some(r) = relation {
+                let rel = self.gameplay.relation(r).ok_or_else(|| format!("prefab {name}, part {part}: no relation {r}"))? as u32;
+                rt.attach(me, find("root")?, rel).map_err(|e| format!("{e:?}"))?;
+            }
+        }
+        Ok(out)
+    }
+
     // ---- tuning (§4) -------------------------------------------------------------------------------
     /// A tuning value: `"group.field"` or `"table.row.field"`.
     pub fn tuning(&self, path: &str) -> Option<Value> {
@@ -496,20 +791,7 @@ impl Game {
     /// Sets a tuning value now: the blob is rewritten (jobs see it next frame, nothing is rebuilt)
     /// and templates that copy it are re-resolved.
     pub fn set_tuning(&mut self, rt: &mut Runtime, path: &str, v: Value) -> Result<(), String> {
-        let parts: Vec<&str> = path.split('.').collect();
-        let (g, row, field) = match parts.as_slice() {
-            [g, f] => (*g, None, *f),
-            [g, r, f] => (*g, Some(*r), *f),
-            _ => return Err(format!("tuning path {path}: group.field or table.row.field")),
-        };
-        let gi = self.gameplay.tuning.iter().position(|x| x.name == g).ok_or_else(|| format!("no tuning group {g}"))?;
-        let grp = &mut self.gameplay.tuning[gi];
-        let k = grp.field(field).ok_or_else(|| format!("tuning {g}: no field {field}"))?;
-        let r = match row {
-            Some(r) => grp.row(r).ok_or_else(|| format!("tuning {g}: no row {r}"))?,
-            None => 0,
-        };
-        grp.rows[r].1[k] = v;
+        let gi = self.override_tuning(path, v)?;
         self.republish(rt, &[gi])
     }
 
@@ -560,6 +842,7 @@ impl Game {
         if !groups.is_empty() {
             // templates copy tuning values: re-resolve them (pools and relations do not change)
             let tables = self.tables(rt.fabric())?;
+            upload_values(rt, &tables)?;
             rt.set_game_templates(tables.templates);
         }
         Ok(())
@@ -567,90 +850,99 @@ impl Game {
 
     // ---- scopes (§7) -------------------------------------------------------------------------------
     pub fn global(&self) -> Option<Handle> {
-        self.global
+        self.globals.last().map(|g| g.1)
+    }
+    /// The global singleton holding component `comp` (`Global<comp>` in jobs).
+    pub fn global_of(&self, f: &Fabric, comp: &str) -> Option<Handle> {
+        let s = f.schema();
+        let c = s.find_component(comp)?;
+        self.globals.iter().find(|(p, _)| s.pattern_components(*p).any(|x| x == c)).map(|g| g.1)
     }
     pub fn team(&self, k: usize) -> Option<Handle> {
         self.teams.get(k).copied()
     }
     /// The player in `slot`, if joined.
-    pub fn player(&self, slot: usize) -> Option<Handle> {
-        (slot < 8 && self.player_mask >> slot & 1 == 1).then(|| self.players[slot])
+    /// The player in `slot` (the gameplay module's player table; alive players only).
+    pub fn player(&self, f: &Fabric, slot: usize) -> Option<Handle> {
+        let t = self.table?;
+        if slot >= 8 || f.read::<u32>(t.id(), f.field("PlayerSlots.mask")?)? >> slot & 1 == 0 {
+            return None;
+        }
+        let h = se_exec::game::read_handle(f, t.id(), f.field(&format!("PlayerSlots.p{slot}"))?);
+        f.is_alive(h).then_some(h)
     }
-    pub fn players(&self) -> impl Iterator<Item = (usize, Handle)> + '_ {
-        (0..8).filter_map(|s| self.player(s).map(|h| (s, h)))
+    /// The joined players: (slot, handle).
+    pub fn players(&self, f: &Fabric) -> Vec<(usize, Handle)> {
+        (0..8).filter_map(|s| self.player(f, s).map(|h| (s, h))).collect()
     }
-    /// The instance `slot`'s player controls (`Player.pawn`), if alive.
-    pub fn pawn(&self, rt: &Runtime, slot: usize) -> Option<Handle> {
-        let p = self.player(slot)?;
-        let fr = rt.fabric().field("Player.pawn")?;
-        let h = se_exec::game::read_handle(rt.fabric(), p.id(), fr);
-        rt.fabric().is_alive(h).then_some(h)
+    pub fn pawn(&self, f: &Fabric, slot: usize) -> Option<Handle> {
+        let p = self.player(f, slot)?;
+        let h = se_exec::game::read_handle(f, p.id(), f.field("Player.pawn")?);
+        f.is_alive(h).then_some(h)
     }
 
-    /// A player joins `slot` (spawned from the Player scope's template): `Player.slot` is set and the
-    /// player tables of the jobs are updated. Returns the player's handle.
+    /// A player joins `slot` from the host (spawned now from the Player scope's template, every
+    /// device: `Player.device` all): `Player.slot` and `Player.source` are set and the player
+    /// table is updated. Returns the player's handle. With `players` in the input config the
+    /// gameplay module's `player_slots` job joins players instead.
     pub fn join(&mut self, rt: &mut Runtime, slot: usize, source: u32) -> Result<Handle, String> {
         let (p, t) = self.player_pattern.ok_or("no Player scope pattern")?;
         if slot >= MAX_PLAYERS {
             return Err(format!("slot {slot}: at most {MAX_PLAYERS} players"));
         }
-        if let Some(h) = self.player(slot) {
+        if let Some(h) = self.player(rt.fabric(), slot) {
             return Ok(h);
         }
+        let table = self.table.ok_or("no player table: add the gameplay module")?;
         let id = self.spawn_one(rt, p, t)?;
         let f = rt.fabric_mut();
-        for (path, v) in [("Player.slot", slot as u32), ("Player.source", source)] {
+        for (path, v) in [("Player.slot", slot as u32), ("Player.source", source), ("Player.device", input::DEVICE_ALL)] {
             if let Some(fr) = f.field(path) {
                 f.write(id, fr, v);
             }
         }
         let h = f.handle(id);
-        self.players[slot] = h;
-        self.player_mask |= 1 << slot;
-        self.publish_scopes(rt);
+        let (pf, mf) = (f.field(&format!("PlayerSlots.p{slot}")).unwrap(), f.field("PlayerSlots.mask").unwrap());
+        let mask = f.read::<u32>(table.id(), mf).unwrap_or(0) | 1 << slot;
+        rt.write(table.id(), pf, h.0);
+        rt.write(table.id(), mf, mask);
         Ok(h)
     }
 
-    /// The player in `slot` leaves (despawned now; its pawn is detached by the pawn relation).
+    /// The player in `slot` leaves (despawned at the next sync point; its pawn is detached by the
+    /// pawn relation).
     pub fn leave(&mut self, rt: &mut Runtime, slot: usize) -> Result<(), String> {
-        let Some(h) = self.player(slot) else { return Ok(()) };
+        let Some(h) = self.player(rt.fabric(), slot) else { return Ok(()) };
         rt.commands().despawn(h);
-        self.player_mask &= !(1 << slot);
-        self.players[slot] = Handle::NULL;
-        self.publish_scopes(rt);
+        let (Some(t), Some(mf)) = (self.table, rt.fabric().field("PlayerSlots.mask")) else { return Ok(()) };
+        let mask = rt.fabric().read::<u32>(t.id(), mf).unwrap_or(0) & !(1 << slot);
+        rt.write(t.id(), mf, mask);
         Ok(())
     }
 
-    /// Writes the scope tables into every job with a `Global<C>` / `Teams<C>` / `Players<C>` /
-    /// `Pawns` parameter (the hidden `ScopeTable` uniforms).
+    /// Publishes the scopes as fabric data (spec 14 §7): every global singleton is named for each
+    /// of its components (the fabric table jobs read `Global<C>` from), and the team handles go
+    /// into the gameplay module's `TeamSlots`.
     pub fn publish_scopes(&self, rt: &mut Runtime) {
-        let global = table_bytes(&[self.global.unwrap_or(Handle::NULL)], self.global.is_some() as u32, self.global.is_some() as u32);
-        let teams = table_bytes(&self.teams, self.teams.len() as u32, (1u32 << self.teams.len()) - 1);
-        let players = table_bytes(&self.players, self.player_mask.count_ones(), self.player_mask);
-        let ex = rt.executor_mut();
-        for j in 0..ex.job_count() {
-            let scopes: Vec<(String, &[u8; 72])> = ex
-                .job(JobId(j))
-                .decl
-                .params
-                .iter()
-                .filter_map(|p| match &p.kind {
-                    ParamKind::Scope { ty, table, .. } => {
-                        let b = if ty.starts_with("Global") {
-                            &global
-                        } else if ty.starts_with("Teams") {
-                            &teams
-                        } else {
-                            &players
-                        };
-                        Some((table.clone(), b))
-                    }
-                    _ => None,
-                })
-                .collect();
-            for (name, b) in scopes {
-                let _ = ex.set_uniform_bytes(JobId(j), &name, b);
+        let comps: Vec<(u32, Handle)> = {
+            let s = rt.fabric().schema();
+            self.globals.iter().flat_map(|&(p, h)| s.pattern_components(p).map(move |c| (c, h))).collect()
+        };
+        for (c, h) in comps {
+            rt.executor_mut().set_global(c, h);
+        }
+        // clock scales and pauses are the engine singleton's ClockControl (spec 14 P1)
+        if let Some(h) = self.global_of(rt.fabric(), "ClockControl") {
+            rt.bind_clock_control(h);
+        }
+        let Some(table) = self.global_of(rt.fabric(), "TeamSlots") else { return };
+        for (k, h) in self.teams.iter().enumerate().take(MAX_TEAMS) {
+            if let Some(fr) = rt.fabric().field(&format!("TeamSlots.t{k}")) {
+                rt.write(table.id(), fr, h.0);
             }
+        }
+        if let Some(fr) = rt.fabric().field("TeamSlots.n") {
+            rt.write(table.id(), fr, self.teams.len() as u32);
         }
     }
 }

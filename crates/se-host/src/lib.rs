@@ -100,7 +100,8 @@ fn same_arena(a: se_fabric::ArenaConfig, b: se_fabric::ArenaConfig) -> bool {
     (a.min_order, a.max_order, a.reserve_bytes) == (b.min_order, b.max_order, b.reserve_bytes.next_multiple_of(max))
 }
 
-fn solve_options(p: &Project) -> SolveOptions {
+/// The solver options of a project's pipeline.
+pub fn solve_options(p: &Project) -> SolveOptions {
     let pl = &p.pipeline;
     SolveOptions {
         phases: pl.phases.clone(),

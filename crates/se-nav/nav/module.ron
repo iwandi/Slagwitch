@@ -1,0 +1,12 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The nav module (spec 13, spec 14 §3): navmesh assets, agents, planning, steering, crowds.
+Module(
+    name: "nav",
+    requires: ["core"],
+    jobs: ["jobs/nav.slang"],
+    phases: [
+        (name: "nav_plan", place: First),
+        (name: "nav_steer", place: After("nav_plan")),
+        (name: "nav_crowd", place: After("nav_steer")),
+    ],
+)

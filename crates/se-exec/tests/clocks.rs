@@ -4,7 +4,7 @@ use se_exec::plan::{SolveOptions, solve};
 use se_exec::runtime::{Runtime, RuntimeConfig};
 use se_exec::{CLOCK_GAME, CLOCK_UI, CLOCK_WORLD, Executor};
 use se_fabric::Fabric;
-use se_slang::{BuildOptions, build_jobs, host_cpu_features};
+use se_slang::{BuildOptions, build_jobs_with, host_cpu_features};
 use std::path::{Path, PathBuf};
 
 fn data() -> PathBuf {
@@ -29,7 +29,10 @@ fn setup(test: &str) -> (Fabric, Executor) {
         job_files: vec![data().join("jobs/ticks.slang")],
         cpu_features: host_cpu_features(),
     };
-    let m = build_jobs(&f.schema(), &opts).unwrap_or_else(|e| panic!("{e}"));
+    // the core module's library (clock_set_scale, clock_commit) with the generated schema module
+    let p = se_schema::load_project(&data()).unwrap();
+    let prelude: String = p.prelude_files().iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    let m = build_jobs_with(&f.schema(), &opts, &prelude).unwrap_or_else(|e| panic!("{e}"));
     (f, Executor::load(m).unwrap())
 }
 
@@ -98,10 +101,14 @@ fn phase_clocks_are_checked() {
 fn jobs_set_clock_scales_and_pauses() {
     let (mut f, ex) = setup("clocks_jobs");
     let (t, d) = (f.schema().find_pattern("ticker").unwrap(), f.schema().find_pattern("director").unwrap());
-    let (mut ticker, mut director) = (Vec::new(), Vec::new());
+    let (mut ticker, mut director, mut engine) = (Vec::new(), Vec::new(), Vec::new());
     f.spawn(t, 1, |r| ticker.extend(r)).unwrap();
     f.spawn(d, 1, |r| director.extend(r)).unwrap();
+    // the core module's engine singleton holds ClockControl (spec 14 P1)
+    f.spawn(f.schema().find_pattern("engine").unwrap(), 1, |r| engine.extend(r)).unwrap();
+    let engine = f.handle(engine[0]);
     let mut rt = Runtime::new(f, ex, &options(), RuntimeConfig { threads: 2, reserve: 0, pin: false }).unwrap();
+    assert!(rt.bind_clock_control(engine));
     let (t, d) = (ticker[0], director[0]);
     let field = |rt: &Runtime, n: &str| rt.fabric().field(n).unwrap();
     let arm = |rt: &mut Runtime, scale: f32, pause: u32| {
@@ -114,11 +121,9 @@ fn jobs_set_clock_scales_and_pauses() {
     };
     let world = |rt: &Runtime| -> f32 { rt.fabric().read(t, field(rt, "Ticks.world")).unwrap() };
     arm(&mut rt, 0.25, 0);
-    let st = rt.run_frame(0.1).unwrap();
-    assert_eq!(st.clock_requests, 4);
+    rt.run_frame(0.1).unwrap();
     assert!((world(&rt) - 0.1).abs() < 1e-6, "this frame still at full speed");
-    let st = rt.run_frame(0.1).unwrap();
-    assert_eq!(st.clock_ignored, 2, "the real clock and clock 15 are not changed");
+    rt.run_frame(0.1).unwrap();
     assert!((world(&rt) - 0.125).abs() < 1e-6, "bullet time from the next frame on");
     assert_eq!((rt.clocks().scale(CLOCK_WORLD), rt.clocks().scale(se_exec::CLOCK_REAL)), (0.25, 1.0));
     // pause the game from a job: the UI phase (where the director runs) goes on

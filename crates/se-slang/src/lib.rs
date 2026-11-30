@@ -244,191 +244,117 @@ fn channel_names(schema: &Schema, k: u32) -> (String, String, String) {
     (format!("{comp}_{fname}"), format!("{comp}.{fname}"), ty)
 }
 
-/// Generated helpers of animation channel `k` (spec 09 §4): the clip sampler for the field's
-/// type and interpolation, the animator and track steps, and the layered blend library resolvers
-/// call. `Anim_<n>`, `AnimKey_<n>`, `Animator_<n>` and `Track_<n>` are generated structs above.
+/// Generated helpers of animation channel `k` (spec 09 §4): the channel's conformance to the
+/// generic animation library of fabric.slang (`AnimChannel_<n> : IAnimChannel`, spec 14 S2) and
+/// the per-channel names jobs and resolvers call (`anim_sample_<n>`, `anim_animator_<n>`,
+/// `anim_track_<n>`, `anim_blend_<n>`, ...). `Anim_<n>`, `AnimKey_<n>`, `Animator_<n>` and
+/// `Track_<n>` are generated structs above.
 fn channel_module(out: &mut String, schema: &Schema, k: u32) {
     let ch = schema.channel(k);
     let (n, path, ty) = channel_names(schema, k);
     let interp = ch.interp();
-    let w = |out: &mut String, s: &str| out.push_str(s);
-    writeln!(out, "// ---- animation channel {path} ({interp:?}{}) ----", if ch.events() { ", events" } else { "" }).unwrap();
+    let ev = ch.events();
+    writeln!(out, "// ---- animation channel {path} ({interp:?}{}) ----", if ev { ", events" } else { "" }).unwrap();
     writeln!(out, "public static const uint CHANNEL_{n} = {k}u;").unwrap();
-    let mix = match interp {
-        Interp::Linear | Interp::Cubic => "a + (b - a) * s",
-        Interp::Rotation => "fab_quat_slerp(a, b, s)",
-        Interp::Step => "s < 1.0 ? a : b",
+    let (mix, fade, arith) = match interp {
+        Interp::Linear | Interp::Cubic => ("a + (b - a) * s", "a + (b - a) * s", true),
+        Interp::Rotation => ("fab_quat_slerp(a, b, s)", "fab_quat_slerp(a, b, s)", true),
+        Interp::Step => ("s < 1.0 ? a : b", "s >= 0.5 ? b : a", false),
     };
-    writeln!(out, "// interpolation between two keys (s in [0, 1])").unwrap();
-    writeln!(out, "public {ty} anim_mix_{n}({ty} a, {ty} b, float s) {{ return {mix}; }}").unwrap();
-    writeln!(out, "// clip length: the time of its last key").unwrap();
+    let rot = interp == Interp::Rotation;
+    let (add, sub, scale) = if arith { ("a + b", "a - b", "a * s") } else { ("a", "a", "a") };
+    let event = if ev { "k.event" } else { "0u" };
+    writeln!(out, "public struct AnimChannel_{n} : {}\n{{", if rot { "IAnimRotation" } else { "IAnimChannel" }).unwrap();
+    writeln!(out, "    typealias V = {ty};\n    typealias Key = AnimKey_{n};\n    typealias Contribution = Anim_{n};").unwrap();
+    writeln!(out, "    static uint channel() {{ return {k}u; }}\n    static bool cubic() {{ return {}; }}", interp == Interp::Cubic)
+        .unwrap();
+    writeln!(out, "    static float key_t(Key k) {{ return k.t; }}\n    static V key_v(Key k) {{ return k.v; }}\n    static uint key_event(Key k) {{ return {event}; }}").unwrap();
+    writeln!(out, "    static V mix(V a, V b, float s) {{ return {mix}; }}\n    static V fade(V a, V b, float s) {{ return {fade}; }}")
+        .unwrap();
+    writeln!(out, "    static V add(V a, V b) {{ return {add}; }}\n    static V sub(V a, V b) {{ return {sub}; }}\n    static V scale(V a, float s) {{ return {scale}; }}").unwrap();
+    writeln!(out, "    static V zero() {{ return Anim_{n}.zero().value; }}").unwrap();
     writeln!(
         out,
-        "public float anim_length_{n}(Asset<AnimKey_{n}> clips, uint clip)\n{{\n    uint cnt = clips.count(clip);\n    return cnt == 0u ? 0.0 : clips.get(clip, cnt - 1u).t;\n}}"
+        "    static Contribution contribution(uint64_t target, V value, float weight, uint layer, uint mode)\n    {{\n        Anim_{n} c = Anim_{n}.zero();\n        c.target = target;\n        c.value = value;\n        c.weight = weight;\n        c.layer = layer;\n        c.mode = mode;\n        return c;\n    }}"
     )
     .unwrap();
-    writeln!(out, "// value of clip `clip` at clip time `at` (keys sorted by time; held before the first and after the last)").unwrap();
-    writeln!(out, "public {ty} anim_sample_{n}(Asset<AnimKey_{n}> clips, uint clip, float at)\n{{").unwrap();
-    w(out, "    uint cnt = clips.count(clip);\n");
-    writeln!(out, "    AnimKey_{n} a = clips.get(clip, 0u);").unwrap();
-    w(out, "    if (cnt <= 1u || at <= a.t)\n        return a.v;\n");
-    writeln!(out, "    AnimKey_{n} b = clips.get(clip, cnt - 1u);").unwrap();
-    w(out, "    if (at >= b.t)\n        return b.v;\n");
-    w(out, "    uint lo = 0u;\n    uint hi = cnt - 1u;\n    while (hi - lo > 1u)\n    {\n        uint mid = (lo + hi) >> 1;\n");
-    w(out, "        if (clips.get(clip, mid).t <= at)\n            lo = mid;\n        else\n            hi = mid;\n    }\n");
-    w(out, "    a = clips.get(clip, lo);\n    b = clips.get(clip, hi);\n");
-    if interp == Interp::Cubic {
-        // Catmull-Rom on uneven key times: tangents from the neighbors (one-sided at the ends)
-        writeln!(
-            out,
-            "    AnimKey_{n} p = clips.get(clip, lo > 0u ? lo - 1u : lo);\n    AnimKey_{n} q = clips.get(clip, min(hi + 1u, cnt - 1u));"
-        )
-        .unwrap();
-        w(out, "    float h = max(b.t - a.t, 1.0e-20);\n    float s = (at - a.t) / h;\n    float s2 = s * s;\n    float s3 = s2 * s;\n");
-        writeln!(
-            out,
-            "    {ty} ma = (b.v - p.v) * (h / max(b.t - p.t, 1.0e-20));\n    {ty} mb = (q.v - a.v) * (h / max(q.t - a.t, 1.0e-20));"
-        )
-        .unwrap();
-        w(
-            out,
-            "    return a.v * (2.0 * s3 - 3.0 * s2 + 1.0) + ma * (s3 - 2.0 * s2 + s) + b.v * (3.0 * s2 - 2.0 * s3) + mb * (s3 - s2);\n}\n",
-        );
-    } else {
-        writeln!(out, "    return anim_mix_{n}(a.v, b.v, (at - a.t) / max(b.t - a.t, 1.0e-20));\n}}").unwrap();
-    }
-    let (ev_params, ev_args) = if ch.events() {
-        writeln!(out, "// records an AnimEvent for every event key crossed moving from position p0 by d").unwrap();
-        writeln!(
-            out,
-            "public void anim_events_{n}(Asset<AnimKey_{n}> clips, uint clip, float p0, float d, float len, uint wrap, uint64_t target, CommandBuffer<AnimEvent> ev)\n{{"
-        )
-        .unwrap();
-        w(out, "    uint cnt = clips.count(clip);\n    for (uint k = 0u; k < cnt; ++k)\n    {\n");
-        writeln!(out, "        AnimKey_{n} key = clips.get(clip, k);").unwrap();
-        w(out, "        if (key.event == 0u || !fab_anim_crossed(p0, d, key.t, len, wrap))\n            continue;\n");
-        w(out, "        AnimEvent e;\n        e.target = target;\n        e.event = key.event;\n");
-        writeln!(out, "        e.channel = CHANNEL_{n};\n        e.time = key.t;\n        ev.record(e);\n    }}\n}}").unwrap();
-        (", CommandBuffer<AnimEvent> ev, uint64_t me", true)
-    } else {
-        ("", false)
-    };
-    // animator path: one contribution, no routing; a crossfade (`next` set) plays both clips
-    // and mixes them by the fade's progress, then switches to the next clip
-    writeln!(out, "// advances an animator on its clock and samples its clip (crossfading into `next` over `fade`").unwrap();
-    writeln!(out, "// seconds of its clock when set): the animator path's contribution").unwrap();
-    writeln!(out, "public Anim_{n} anim_animator_{n}(inout Animator_{n} an, Asset<AnimKey_{n}> clips, Frame frame{ev_params})\n{{")
-        .unwrap();
-    writeln!(out, "    float len = anim_length_{n}(clips, an.clip);").unwrap();
-    w(out, "    float dc = frame.dt_of(an.clock);\n    float d = dc * an.speed;\n    float p0 = an.time;\n");
-    w(out, "    an.time = fab_anim_advance(p0, d, len, an.wrap);\n");
-    w(out, "    bool fading = an.next != ANIM_NONE;\n    float s = 0.0;\n    float nlen = 0.0;\n    float np0 = 0.0;\n");
-    writeln!(out, "    if (fading)\n    {{\n        nlen = anim_length_{n}(clips, an.next);").unwrap();
-    w(out, "        np0 = an.next_time;\n        an.next_time = fab_anim_advance(np0, d, nlen, an.wrap);\n");
-    w(out, "        an.fade_t += abs(dc);\n        s = an.fade > 0.0 ? min(an.fade_t / an.fade, 1.0) : 1.0;\n    }\n");
-    if ev_args {
-        // events from the clip that dominates the mix
-        writeln!(out, "    if (fading && s >= 0.5)\n        anim_events_{n}(clips, an.next, np0, d, nlen, an.wrap, me, ev);").unwrap();
-        writeln!(out, "    else\n        anim_events_{n}(clips, an.clip, p0, d, len, an.wrap, me, ev);").unwrap();
-    }
-    writeln!(out, "    Anim_{n} c = Anim_{n}.zero();").unwrap();
-    writeln!(out, "    c.target = {};", if ev_args { "me" } else { "INSTANCE_NULL" }).unwrap();
-    writeln!(out, "    c.value = anim_sample_{n}(clips, an.clip, fab_anim_local(an.time, len, an.wrap));").unwrap();
-    w(out, "    bool has = clips.count(an.clip) > 0u;\n    if (fading && clips.count(an.next) > 0u)\n    {\n");
-    writeln!(out, "        {ty} v = anim_sample_{n}(clips, an.next, fab_anim_local(an.next_time, nlen, an.wrap));").unwrap();
-    let fade = if interp == Interp::Step { "s >= 0.5 ? v : c.value" } else { "anim_mix_{n}(c.value, v, s)" };
-    writeln!(out, "        c.value = has ? {} : v;\n        has = true;\n    }}", fade.replace("{n}", &n)).unwrap();
-    w(out, "    if (fading && s >= 1.0)\n    {\n        an.clip = an.next;\n        an.time = an.next_time;\n");
-    w(out, "        an.next = ANIM_NONE;\n        an.next_time = 0.0;\n        an.fade_t = 0.0;\n    }\n");
-    w(out, "    c.weight = has ? an.weight : 0.0;\n    return c;\n}\n");
-    writeln!(out, "// starts a crossfade of the animator into clip `clip` over `fade` seconds of its clock").unwrap();
     writeln!(
         out,
-        "public void anim_crossfade_{n}(inout Animator_{n} an, uint clip, float fade)\n{{\n    an.next = clip;\n    an.next_time = 0.0;\n    an.fade = fade;\n    an.fade_t = 0.0;\n}}"
+        "    static V c_value(Contribution c) {{ return c.value; }}\n    static float c_weight(Contribution c) {{ return c.weight; }}"
     )
     .unwrap();
-    // track path: a contribution routed to the target
-    let (tp, ta) = if ev_args { (", CommandBuffer<AnimEvent> ev", true) } else { ("", false) };
-    writeln!(out, "// advances a track and records its contribution to the target (the track path)").unwrap();
+    writeln!(
+        out,
+        "    static uint c_layer(Contribution c) {{ return c.layer; }}\n    static uint c_mode(Contribution c) {{ return c.mode; }}"
+    )
+    .unwrap();
+    if rot {
+        writeln!(out, "    static float4 quat(V v) {{ return v; }}\n    static V from_quat(float4 q) {{ return q; }}").unwrap();
+    }
+    writeln!(out, "}};").unwrap();
+    let c = format!("AnimChannel_{n}");
+    writeln!(out, "public {ty} anim_mix_{n}({ty} a, {ty} b, float s) {{ return {c}.mix(a, b, s); }}").unwrap();
+    writeln!(out, "public float anim_length_{n}(Asset<AnimKey_{n}> clips, uint clip) {{ return anim_length<{c}>(clips, clip); }}").unwrap();
+    writeln!(
+        out,
+        "public {ty} anim_sample_{n}(Asset<AnimKey_{n}> clips, uint clip, float at) {{ return anim_sample<{c}>(clips, clip, at); }}"
+    )
+    .unwrap();
+    // the play state shared by animators and tracks, copied in and out of the components
+    let fields = ["clip", "time", "speed", "weight", "clock", "wrap"];
+    let load = |out: &mut String, v: &str, extra: &[&str]| {
+        writeln!(out, "    AnimPlay p;").unwrap();
+        for f in fields.iter().chain(extra) {
+            writeln!(out, "    p.{f} = {v}.{f};").unwrap();
+        }
+    };
+    let store = |out: &mut String, v: &str, extra: &[&str]| {
+        for f in ["clip", "time"].iter().chain(extra) {
+            writeln!(out, "    {v}.{f} = p.{f};").unwrap();
+        }
+    };
+    if ev {
+        writeln!(out, "// records an AnimEvent for every event key crossed").unwrap();
+        writeln!(out, "public void anim_events_{n}(Asset<AnimKey_{n}> clips, AnimCrossing x, uint wrap, uint64_t target, CommandBuffer<AnimEvent> ev)\n{{").unwrap();
+        writeln!(out, "    for (uint k = 0u; k < clips.count(x.clip); ++k)\n    {{\n        AnimEvent e;").unwrap();
+        writeln!(out, "        if (!anim_event_key<{c}>(clips, x, wrap, k, e.event, e.time))\n            continue;").unwrap();
+        writeln!(out, "        e.target = target;\n        e.channel = CHANNEL_{n};\n        ev.record(e);\n    }}\n}}").unwrap();
+    }
+    let (evp, eva) = if ev { (", CommandBuffer<AnimEvent> ev, uint64_t me", true) } else { ("", false) };
+    writeln!(out, "public Anim_{n} anim_animator_{n}(inout Animator_{n} an, Asset<AnimKey_{n}> clips, Frame frame{evp})\n{{").unwrap();
+    let crossfade = ["next", "next_time", "fade", "fade_t"];
+    load(out, "an", &crossfade);
+    writeln!(
+        out,
+        "    AnimCrossing x;\n    Anim_{n} c = anim_animator<{c}>(p, clips, frame, {}, x);",
+        if eva { "me" } else { "INSTANCE_NULL" }
+    )
+    .unwrap();
+    store(out, "an", &crossfade);
+    if eva {
+        writeln!(out, "    anim_events_{n}(clips, x, an.wrap, me, ev);").unwrap();
+    }
+    writeln!(out, "    return c;\n}}").unwrap();
+    writeln!(out, "public void anim_crossfade_{n}(inout Animator_{n} an, uint clip, float fade)\n{{\n    an.next = clip;\n    an.next_time = 0.0;\n    an.fade = fade;\n    an.fade_t = 0.0;\n}}").unwrap();
+    let tp = if ev { ", CommandBuffer<AnimEvent> ev" } else { "" };
     writeln!(
         out,
         "public void anim_track_{n}(inout Track_{n} tr, Asset<AnimKey_{n}> clips, Frame frame, CommandBuffer<Anim_{n}> contribs{tp})\n{{"
     )
     .unwrap();
-    writeln!(out, "    float len = anim_length_{n}(clips, tr.clip);").unwrap();
-    w(
-        out,
-        "    float d = frame.dt_of(tr.clock) * tr.speed;\n    float p0 = tr.time;\n    tr.time = fab_anim_advance(p0, d, len, tr.wrap);\n",
-    );
-    if ta {
-        writeln!(out, "    anim_events_{n}(clips, tr.clip, p0, d, len, tr.wrap, tr.target, ev);").unwrap();
+    load(out, "tr", &[]);
+    writeln!(out, "    p.next = ANIM_NONE;\n    AnimCrossing x;\n    Anim_{n} c;\n    bool has = anim_track<{c}>(p, clips, frame, tr.target, tr.layer, tr.mode, c, x);").unwrap();
+    store(out, "tr", &[]);
+    if ev {
+        writeln!(out, "    anim_events_{n}(clips, x, tr.wrap, tr.target, ev);").unwrap();
     }
-    w(out, "    if (clips.count(tr.clip) == 0u)\n        return;\n");
-    writeln!(out, "    Anim_{n} c;").unwrap();
-    writeln!(out, "    c.target = tr.target;\n    c.value = anim_sample_{n}(clips, tr.clip, fab_anim_local(tr.time, len, tr.wrap));")
-        .unwrap();
-    w(out, "    c.weight = tr.weight;\n    c.layer = tr.layer;\n    c.mode = tr.mode;\n    contribs.record(c);\n}\n");
-    // layered blend (spec 09 §4.3)
-    writeln!(out, "// Layered blend of contributions over `base` (spec 09 §4.3): layers in ascending `layer`; within").unwrap();
-    writeln!(out, "// a layer the ANIM_BLEND contributions' weighted average replaces the value by their total weight").unwrap();
-    writeln!(out, "// (at most 1), then ANIM_ADD ones are added (rotations: applied). Record order, never a priority.").unwrap();
-    writeln!(out, "public {ty} anim_blend_{n}({ty} base, Contributions<Anim_{n}> c)\n{{").unwrap();
-    writeln!(out, "    {ty} v = base;").unwrap();
-    w(out, "    uint cnt = c.count();\n    uint layer = 0u;\n    bool first = true;\n    while (true)\n    {\n");
-    w(out, "        bool any = false;\n        uint next = 0u;\n        for (uint k = 0u; k < cnt; ++k)\n        {\n");
-    w(out, "            uint l = c.get(k).layer;\n            if ((first || l > layer) && (!any || l < next))\n            {\n");
-    w(out, "                next = l;\n                any = true;\n            }\n        }\n        if (!any)\n            break;\n");
-    w(out, "        layer = next;\n        first = false;\n");
-    match interp {
-        Interp::Linear | Interp::Cubic => {
-            writeln!(out, "        {ty} sum = Anim_{n}.zero().value;\n        {ty} add = sum;\n        float w = 0.0;").unwrap();
-
-            w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
-            writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
-            w(
-                out,
-                "            if (e.layer != layer)\n                continue;\n            if (e.mode == ANIM_ADD)\n                add = add + e.value * e.weight;\n",
-            );
-            w(
-                out,
-                "            else\n            {\n                sum = sum + e.value * e.weight;\n                w += e.weight;\n            }\n        }\n",
-            );
-            writeln!(out, "        if (w > 0.0)\n            v = anim_mix_{n}(v, sum * (1.0 / w), min(w, 1.0));\n        v = v + add;")
-                .unwrap();
-        }
-        Interp::Rotation => {
-            w(
-                out,
-                "        float4 sum = float4(0.0, 0.0, 0.0, 0.0);\n        float4 add = float4(0.0, 0.0, 0.0, 1.0);\n        float w = 0.0;\n",
-            );
-            w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
-            writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
-            w(out, "            if (e.layer != layer)\n                continue;\n            if (e.mode == ANIM_ADD)\n");
-            w(out, "                add = fab_quat_mul(fab_quat_slerp(float4(0.0, 0.0, 0.0, 1.0), e.value, e.weight), add);\n");
-            w(
-                out,
-                "            else\n            {\n                float4 q = e.value;\n                if (w > 0.0 && dot(q, sum) < 0.0)\n                    q = -q; // one hemisphere\n",
-            );
-            w(out, "                sum += q * e.weight;\n                w += e.weight;\n            }\n        }\n");
-            w(out, "        if (w > 0.0 && dot(sum, sum) > 0.0)\n            v = fab_quat_slerp(v, normalize(sum), min(w, 1.0));\n");
-            w(out, "        v = fab_quat_mul(add, v);\n        if (dot(v, v) > 0.0)\n            v = normalize(v);\n");
-        }
-        Interp::Step => {
-            writeln!(out, "        {ty} best = v;\n        float bw = -1.0;\n        float w = 0.0;").unwrap();
-            w(out, "        for (uint k = 0u; k < cnt; ++k)\n        {\n");
-            writeln!(out, "            Anim_{n} e = c.get(k);").unwrap();
-            w(out, "            if (e.layer != layer || e.mode == ANIM_ADD)\n                continue; // stepped values do not add\n");
-            w(
-                out,
-                "            w += e.weight;\n            if (e.weight > bw)\n            {\n                bw = e.weight;\n                best = e.value;\n            }\n        }\n",
-            );
-            w(
-                out,
-                "        if (min(w, 1.0) >= 0.5)\n            v = best; // the heaviest contribution, once the layer weighs at least half\n",
-            );
-        }
-    }
-    w(out, "    }\n    return v;\n}\n\n");
+    writeln!(out, "    if (has)\n        contribs.record(c);\n}}").unwrap();
+    let blend = match interp {
+        Interp::Linear | Interp::Cubic => "anim_blend_linear",
+        Interp::Rotation => "anim_blend_rotation",
+        Interp::Step => "anim_blend_step",
+    };
+    writeln!(out, "public {ty} anim_blend_{n}({ty} base, Contributions<Anim_{n}> c) {{ return {blend}<{c}>(base, c); }}\n").unwrap();
 }
 
 /// Generated track sampler jobs (spec 09 §4.2), one per channel whose `Track_<n>` component some
@@ -451,6 +377,50 @@ fn track_jobs(schema: &Schema, tracks: &[bool]) -> String {
         .unwrap();
     }
     out
+}
+
+/// Generated cell jobs (spec 14 S4), one per spatial domain with a `SpatialCell_<domain>`
+/// component: phase `spatial` (run by the runtime before an index build that needs fresh cells),
+/// the key's row-major cell index into `SpatialCell_<domain>.cell`.
+fn spatial_cell_jobs(schema: &Schema) -> Option<String> {
+    let mut out = String::from(
+        "// GENERATED spatial cell jobs (spec 14 S4). Do not edit.
+import fabric;
+import schema;
+
+",
+    );
+    let mut any = false;
+    for d in 0..schema.domain_count() {
+        let name = schema.domain_name(d);
+        if !is_ident(name) || schema.find_component(&format!("SpatialCell_{name}")).is_none() {
+            continue;
+        }
+        let dd = schema.domain(d);
+        let key = format!(
+            "{}.{}",
+            schema.component_name(dd.key_comp),
+            schema.field_name(&schema.component_field(dd.key_comp, dd.key_field as u32))
+        );
+        let n = dd.dims;
+        writeln!(
+            out,
+            "[Job(\"spatial.{name}.cells\")]
+[Phase(\"spatial\")]"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "void spatial_cells_{name}([Field(\"{key}\")] float{n} key, [Field(\"SpatialCell_{name}.cell\")] out uint64_t cell)
+{{
+    cell = region_cell<{n}, Domain_{name}>(key);
+}}
+"
+        )
+        .unwrap();
+        any = true;
+    }
+    any.then_some(out)
 }
 
 /// Channels whose track component some pattern stores: they get a track sampler job, and their
@@ -664,18 +634,25 @@ fn region_module(out: &mut String, schema: &Schema, d: u32) -> Result<(), String
         let fd = schema.component_field(c, f as u32);
         field_type_spelling(Scalar::from_u8(fd.scalar).unwrap_or(Scalar::F32), fd.lanes)
     };
+    // the domain: the generic index (fabric.slang RegionIndex) with its bounds, the snapshot
+    // columns beside the key, typed accessors (spec 14 §5, S1)
     let vt = format!("vector<float,{dims}>");
-    let axes = ["x", "y", "z"];
-    let cells: Vec<u32> = (0..dims).map(|a| dd.cells(a)).collect();
+    let lo = (0..3).map(|a| if a < dims { f32_lit(dd.min[a]) } else { "0.0".into() }).collect::<Vec<_>>().join(", ");
+    let cells = (0..3).map(|a| if a < dims { dd.cells(a) } else { 1 }.to_string() + "u").collect::<Vec<_>>().join(", ");
     writeln!(out, "// spatial domain {name}: {dims}D, cell {} (M6a/M6b)", dd.cell_size).unwrap();
-    writeln!(out, "public struct Region_{name}\n{{").unwrap();
-    writeln!(out, "    StructuredBuffer<uint4> cells; // (index lo, index hi, first, count), sorted by row-major cell index").unwrap();
-    writeln!(out, "    StructuredBuffer<uint2> dense; // (first, count) for every cell, if ndense > 0").unwrap();
-    writeln!(out, "    StructuredBuffer<uint> ids;").unwrap();
-    for (i, &(c, f)) in fields.iter().enumerate() {
+    // the bounds as compile-time constants: the generic index specializes on them
+    writeln!(
+        out,
+        "public struct Domain_{name} : IDomain\n{{\n    static float3 lo() {{ return float3({lo}); }}\n    static float size() {{ return {}; }}\n    static uint3 dims() {{ return uint3({cells}); }}\n}};",
+        f32_lit(dd.cell_size)
+    )
+    .unwrap();
+    writeln!(out, "public typealias Query_{name} = RegionQuery<{dims}, Domain_{name}>;\npublic typealias Nearest_{name} = RegionNearest;")
+        .unwrap();
+    writeln!(out, "public struct Region_{name}\n{{\n    public RegionIndex<{dims}, Domain_{name}> r;").unwrap();
+    for (i, &(c, f)) in fields.iter().enumerate().skip(1) {
         writeln!(out, "    StructuredBuffer<{}> c{i};", ty(c, f)).unwrap();
     }
-    writeln!(out, "    uint ncells;\n    uint ndense;\n    uint nentries;").unwrap();
     let mut args = vec![
         "StructuredBuffer<uint4> cells_".to_string(),
         "StructuredBuffer<uint2> dense_".to_string(),
@@ -684,129 +661,25 @@ fn region_module(out: &mut String, schema: &Schema, d: u32) -> Result<(), String
     args.extend(fields.iter().enumerate().map(|(i, &(c, f))| format!("StructuredBuffer<{}> c{i}_", ty(c, f))));
     args.extend(["uint ncells_".to_string(), "uint ndense_".to_string(), "uint nentries_".to_string()]);
     writeln!(out, "    public __init({})\n    {{", args.join(", ")).unwrap();
-    writeln!(out, "        cells = cells_;\n        dense = dense_;\n        ids = ids_;").unwrap();
-    for i in 0..fields.len() {
+    writeln!(out, "        r = RegionIndex<{dims}, Domain_{name}>(cells_, dense_, ids_, c0_, ncells_, ndense_, nentries_);").unwrap();
+    for i in 1..fields.len() {
         writeln!(out, "        c{i} = c{i}_;").unwrap();
     }
-    writeln!(out, "        ncells = ncells_;\n        ndense = ndense_;\n        nentries = nentries_;\n    }}").unwrap();
-    writeln!(out, "    // number of indexed instances; entries are 0 .. count()").unwrap();
-    writeln!(out, "    public uint count() {{ return nentries; }}").unwrap();
-    writeln!(out, "    // instance id of entry k").unwrap();
-    writeln!(out, "    public uint id(uint k) {{ return ids[k]; }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    public uint count() {{ return r.count(); }}\n    public uint id(uint k) {{ return r.id(k); }}").unwrap();
     for (i, &(c, f)) in fields.iter().enumerate() {
         let fname = schema.field_name(&schema.component_field(c, f as u32));
-        writeln!(out, "    public {} {}_{fname}(uint k) {{ return c{i}[k]; }}", ty(c, f), schema.component_name(c)).unwrap();
+        let get = if i == 0 { "r.key(k)".to_string() } else { format!("c{i}[k]") };
+        writeln!(out, "    public {} {}_{fname}(uint k) {{ return {get}; }}", ty(c, f), schema.component_name(c)).unwrap();
     }
-    let (cargs, lin) = if dims == 3 {
-        ("uint x, uint y, uint z", format!("uint64_t(x) + {}ull * (uint64_t(y) + {}ull * uint64_t(z))", cells[0], cells[1]))
-    } else {
-        ("uint x, uint y", format!("uint64_t(x) + {}ull * uint64_t(y)", cells[0]))
-    };
-    writeln!(out, "    // row-major index of a cell").unwrap();
-    writeln!(out, "    public uint64_t index({cargs}) {{ return {lin}; }}").unwrap();
-    writeln!(out, "    // first entry of the first cell with index >= i (nentries if none)").unwrap();
-    writeln!(out, "    public uint start(uint64_t i)\n    {{").unwrap();
-    writeln!(out, "        if (ndense > 0u)\n            return i < uint64_t(ndense) ? dense[uint(i)].x : nentries;").unwrap();
-    writeln!(out, "        uint k = fab_cell_lower_bound(cells, ncells, i);\n        return k < ncells ? cells[k].z : nentries;\n    }}")
-        .unwrap();
-    writeln!(out, "    // entries [first, first + count) of one cell").unwrap();
-    writeln!(out, "    public bool cell({cargs}, out uint first, out uint count)\n    {{").unwrap();
-    let call = if dims == 3 { "index(x, y, z)" } else { "index(x, y)" };
-    writeln!(out, "        uint64_t i = {call};\n        first = start(i);\n        count = start(i + 1ull) - first;\n        return count > 0u;\n    }}").unwrap();
-    writeln!(out, "    // entries whose key lies within `radius` of `center`").unwrap();
-    writeln!(out, "    public Query_{name} sphere({vt} center, float radius) {{ return Query_{name}(this, center, center, radius); }}")
-        .unwrap();
-    writeln!(out, "    // entries whose key lies in the box [lo, hi]").unwrap();
-    writeln!(out, "    public Query_{name} box({vt} lo, {vt} hi) {{ return Query_{name}(this, lo, hi, -1.0); }}").unwrap();
-    // k-nearest (M6c): up to 16, sorted by distance; ties keep the earlier visited entry
-    let nd = (0..dims).map(|a| format!("d.{0} * d.{0}", axes[a])).collect::<Vec<_>>().join(" + ");
-    writeln!(out, "    // the k (<= 16) entries nearest to `center` within `max_radius`, nearest first; the").unwrap();
-    writeln!(out, "    // instance `exclude` (e.g. the caller's own id) is skipped").unwrap();
-    writeln!(out, "    public Nearest_{name} nearest({vt} center, uint k, float max_radius, uint exclude)\n    {{").unwrap();
-    writeln!(
-        out,
-        "        Nearest_{name} r;\n        r.n = 0u;\n        uint kk = min(k, 16u);\n        if (kk == 0u)\n            return r;"
-    )
-    .unwrap();
-    writeln!(out, "        float r2 = max_radius * max_radius;\n        Query_{name} q = Query_{name}(this, center, center, max_radius);\n        uint first, last;").unwrap();
-    writeln!(out, "        while (q.next_range(first, last))\n        {{\n            for (uint i = first; i < last; ++i)\n            {{")
-        .unwrap();
-    writeln!(out, "                if (ids[i] == exclude)\n                    continue;\n                {vt} d = c0[i] - center;\n                float dd = {nd};").unwrap();
-    writeln!(out, "                if (dd > r2 || (r.n == kk && dd >= r.d2[kk - 1u]))\n                    continue;").unwrap();
-    writeln!(out, "                uint j = r.n < kk ? r.n : kk - 1u;\n                if (r.n < kk)\n                    r.n += 1u;")
-        .unwrap();
-    writeln!(out, "                while (j > 0u && r.d2[j - 1u] > dd)\n                {{\n                    r.d2[j] = r.d2[j - 1u];\n                    r.e[j] = r.e[j - 1u];\n                    j -= 1u;\n                }}").unwrap();
-    writeln!(out, "                r.d2[j] = dd;\n                r.e[j] = i;\n            }}\n        }}\n        return r;\n    }}")
-        .unwrap();
+    let (cargs, cell) = if dims == 3 { ("uint x, uint y, uint z", "uint3(x, y, z)") } else { ("uint x, uint y", "uint3(x, y, 0u)") };
+    writeln!(out, "    public uint64_t index({cargs}) {{ return r.index({cell}); }}").unwrap();
+    writeln!(out, "    public uint start(uint64_t i) {{ return r.start(i); }}").unwrap();
+    writeln!(out, "    public bool cell({cargs}, out uint first, out uint count) {{ return r.cell({cell}, first, count); }}").unwrap();
+    writeln!(out, "    public Query_{name} sphere({vt} center, float radius) {{ return r.sphere(center, radius); }}").unwrap();
+    writeln!(out, "    public Query_{name} box({vt} lo, {vt} hi) {{ return r.box(lo, hi); }}").unwrap();
+    writeln!(out, "    public Nearest_{name} nearest({vt} center, uint k, float max_radius, uint exclude) {{ return r.nearest(center, k, max_radius, exclude); }}").unwrap();
     writeln!(out, "}};\n").unwrap();
-    writeln!(out, "// result of Region_{name}.nearest: entries (indices into the region) and squared distances").unwrap();
-    writeln!(out, "public struct Nearest_{name}\n{{\n    uint n;\n    uint e[16];\n    float d2[16];").unwrap();
-    writeln!(out, "    public uint count() {{ return n; }}\n    public uint entry(uint i) {{ return e[min(i, 15u)]; }}\n    public float dist2(uint i) {{ return d2[min(i, 15u)]; }}\n}};\n").unwrap();
-
-    let inv = 1.0 / dd.cell_size;
-    let pad = dd.cell_size / 16.0; // conservative culling: float rounding of cell coordinates
-    writeln!(out, "// Iterates the rows of cells (along x; rows z, y ascending) overlapping a sphere or box. A").unwrap();
-    writeln!(out, "// row's cells are contiguous entries, so `next_range` yields one entry range per row (the caller").unwrap();
-    writeln!(out, "// tests the entries); rows that cannot hold a match are skipped. `next` yields matching entries.").unwrap();
-    writeln!(out, "public struct Query_{name}\n{{").unwrap();
-    writeln!(out, "    Region_{name} r;\n    {vt} qlo;\n    {vt} qhi;\n    {vt} c;\n    float r2;").unwrap();
-    writeln!(out, "    uint lo[{dims}];\n    uint hi[{dims}];\n    uint at[{dims}];\n    uint k;\n    uint end;\n    bool done;").unwrap();
-    writeln!(out, "    // radius >= 0: sphere around a == b; radius < 0: box [a, b]").unwrap();
-    writeln!(out, "    public __init(Region_{name} region, {vt} a, {vt} b, float radius)\n    {{").unwrap();
-    writeln!(out, "        r = region;\n        c = a;\n        r2 = radius < 0.0 ? -1.0 : radius * radius;").unwrap();
-    writeln!(out, "        float e = max(radius, 0.0);\n        qlo = a - e;\n        qhi = b + e;").unwrap();
-    for (a, ax) in axes.iter().enumerate().take(dims) {
-        let lo = f32_lit(dd.min[a]);
-        writeln!(out, "        lo[{a}] = fab_cell_coord(qlo.{ax}, {lo}, {}, {}u);", f32_lit(inv), cells[a]).unwrap();
-        writeln!(out, "        hi[{a}] = fab_cell_coord(qhi.{ax}, {lo}, {}, {}u);", f32_lit(inv), cells[a]).unwrap();
-        writeln!(out, "        at[{a}] = lo[{a}];").unwrap();
-    }
-    writeln!(out, "        k = 0u;\n        end = 0u;\n        done = false;\n    }}").unwrap();
-    writeln!(out, "    [mutating]\n    public bool next_range(out uint first, out uint last)\n    {{\n        while (!done)\n        {{")
-        .unwrap();
-    for a in 1..dims {
-        writeln!(out, "            uint p{a} = at[{a}];").unwrap();
-    }
-    if dims == 3 {
-        writeln!(out, "            at[1] += 1u;\n            if (at[1] > hi[1])\n            {{\n                at[1] = lo[1];\n                at[2] += 1u;\n                if (at[2] > hi[2])\n                    done = true;\n            }}").unwrap();
-    } else {
-        writeln!(out, "            at[1] += 1u;\n            if (at[1] > hi[1])\n                done = true;").unwrap();
-    }
-    // cull rows of spheres by their distance in y (and z); edge cells are open
-    writeln!(out, "            if (r2 >= 0.0)\n            {{\n                float dd = 0.0;").unwrap();
-    for (a, ax) in axes.iter().enumerate().take(dims).skip(1) {
-        let (lo, cs) = (dd.min[a], dd.cell_size);
-        writeln!(
-            out,
-            "                {{\n                    float b0 = p{a} == 0u ? -3.0e38 : {} + float(p{a}) * {} - {};\n                    float b1 = p{a} + 1u >= {}u ? 3.0e38 : {} + float(p{a} + 1u) * {} + {};\n                    float t = max(max(b0 - c.{ax}, c.{ax} - b1), 0.0);\n                    dd += t * t;\n                }}",
-            f32_lit(lo),
-            f32_lit(cs),
-            f32_lit(pad),
-            cells[a],
-            f32_lit(lo),
-            f32_lit(cs),
-            f32_lit(pad)
-        )
-        .unwrap();
-    }
-    writeln!(out, "                if (dd > r2)\n                    continue;\n            }}").unwrap();
-    let (rlo, rhi) =
-        if dims == 3 { ("r.index(lo[0], p1, p2)", "r.index(hi[0], p1, p2)") } else { ("r.index(lo[0], p1)", "r.index(hi[0], p1)") };
-    writeln!(out, "            uint s = r.start({rlo});\n            uint e = r.start({rhi} + 1ull);").unwrap();
-    writeln!(out, "            if (e > s)\n            {{\n                first = s;\n                last = e;\n                return true;\n            }}").unwrap();
-    writeln!(out, "        }}\n        first = 0u;\n        last = 0u;\n        return false;\n    }}").unwrap();
-    let dist = (0..dims).map(|a| format!("d.{0} * d.{0}", axes[a])).collect::<Vec<_>>().join(" + ");
-    let inbox = (0..dims).map(|a| format!("p.{0} >= qlo.{0} && p.{0} <= qhi.{0}", axes[a])).collect::<Vec<_>>().join(" && ");
-    writeln!(out, "    // next matching entry; false when done").unwrap();
-    writeln!(out, "    [mutating]\n    public bool next(out uint e)\n    {{\n        while (true)\n        {{").unwrap();
-    writeln!(
-        out,
-        "            if (k < end)\n            {{\n                uint i = k;\n                k += 1u;\n                {vt} p = r.c0[i];"
-    )
-    .unwrap();
-    writeln!(out, "                bool hit;\n                if (r2 >= 0.0)\n                {{\n                    {vt} d = p - c;\n                    hit = {dist} <= r2;\n                }}\n                else\n                    hit = {inbox};").unwrap();
-    writeln!(out, "                if (hit)\n                {{\n                    e = i;\n                    return true;\n                }}\n                continue;\n            }}").unwrap();
-    writeln!(out, "            if (!next_range(k, end))\n            {{\n                e = 0u;\n                return false;\n            }}\n        }}\n    }}\n}};\n").unwrap();
     Ok(())
 }
 
@@ -1227,6 +1100,9 @@ pub struct DomainInfo {
     pub patterns: Vec<u16>,
     /// Dense cell directory entries (`dense_cells`; 0 = binary search only).
     pub dense: u32,
+    /// The domain's cell column `SpatialCell_<name>.cell` (component), written by the generated
+    /// cell job (spec 14 S4); None for schemas built without it (the glue computes cells then).
+    pub cell: Option<u32>,
 }
 
 /// An asset type of the schema (A0): the executor keeps one store per type.
@@ -1300,6 +1176,12 @@ pub fn build_jobs_with(schema: &Schema, opts: &BuildOptions, prelude: &str) -> R
     if tracks.iter().any(|&t| t) {
         let p = opts.out_dir.join("anim_tracks.slang");
         std::fs::write(&p, track_jobs(schema, &tracks)).map_err(|e| e.to_string())?;
+        job_files.push(p);
+    }
+    // the spatial domains' cell jobs (spec 14 S4)
+    if let Some(src) = spatial_cell_jobs(schema) {
+        let p = opts.out_dir.join("spatial_cells.slang");
+        std::fs::write(&p, src).map_err(|e| e.to_string())?;
         job_files.push(p);
     }
     let to_str = |p: &Path| p.to_string_lossy().into_owned();
@@ -1404,6 +1286,7 @@ pub fn build_jobs_with(schema: &Schema, opts: &BuildOptions, prelude: &str) -> R
                     .collect(),
                 patterns: (1..schema.pattern_count() as u16).filter(|&p| schema.pattern_domain(p) == Some(d)).collect(),
                 dense: dense_cells(&dd),
+                cell: schema.find_component(&format!("SpatialCell_{}", schema.domain_name(d))),
             }
         })
         .collect();

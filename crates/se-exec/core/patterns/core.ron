@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // the engine singleton (spec 14 §4.1)
+    "engine": (components: ["Viewport", "EngineStats", "ClockControl"], scope: Global),
+})

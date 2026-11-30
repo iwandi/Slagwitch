@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // the physics world singleton (spec 14 S3)
+    "physics_world": (components: ["PhysicsWorld"], scope: Global),
+})

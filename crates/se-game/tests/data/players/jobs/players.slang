@@ -6,7 +6,7 @@ import schema;
 [Phase("input")]
 void ai_pilot([Field("Player.source")] uint source, [Field("PlayerInput.move")] inout float2 move, [Field("PlayerInput.fire")] inout uint fire)
 {
-    if (source != 2u)
+    if (source != SOURCE_AI)
         return;
     move = float2(0.0, -1.0);
     fire = INPUT_HELD;

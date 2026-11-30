@@ -32,6 +32,11 @@ pub struct MapCfg {
     pub rows: Vec<String>,
     #[serde(default)]
     pub legend: BTreeMap<String, TileCfg>,
+    /// Tuning values filled from the map when it is the active one (spec 14 §9 K3): tuning path
+    /// -> `"cell:<char>.<k>"` (the k-th such cell's center; past the last: the last),
+    /// `"count:<char>"`, or any template reference (`"asset:nav.<map>"`).
+    #[serde(default)]
+    pub tuning: BTreeMap<String, String>,
 }
 
 impl MapCfg {

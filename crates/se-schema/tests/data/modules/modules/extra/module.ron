@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Module(
+    name: "extra",
+    requires: ["core"],
+    jobs: ["jobs/extra.slang"],
+    options: { "fast": (jobs: ["jobs/fast.slang"], replaces: ["jobs/extra.slang"]) },
+    phases: [ (name: "extra_pre", place: Before("move"), repeat: 2), (name: "extra_post", place: After("move"), clock: "world") ],
+)

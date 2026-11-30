@@ -22,6 +22,7 @@ Start reading at [docs/spec/00-overview.md](docs/spec/00-overview.md).
 | [11 Geometry and UI](docs/spec/11-geometry-ui.md) | Generated meshes (load time and run time), bindless textures, MTSDF atlases (msdfgen + FreeType from source), UI as fabric entities laid out by Slang jobs and drawn by a GPU UI pass (U0–U6 implemented) |
 | [12 GPU work](docs/spec/12-gpu-work.md) | GPU jobs (`[GpuJob]`, GPU-resident components), procedural shapes generated in the mesh shader, the UI layout on the GPU (W0–W3 implemented) |
 | [13 Navigation](docs/spec/13-navigation.md) | Navmeshes from grid maps, A* and string pulling per agent in Slang jobs, crowd costs; a tower-defense stress test (N0–N4 implemented) |
+| [14 Engine shape](docs/spec/14-engine-shape.md) | Modules (`module.ron`, names on a search path, phase placement), the app shell `se-app` that runs a project without game Rust, engine state in the fabric (`Viewport`, `EngineStats`, `Camera`, `ClockControl`, `PhysicsWorld`), map-driven startup and tuning, prefabs; input and players as gameplay jobs, the fabric table for lookups, assets and scopes, generic spatial index and animation library in Slang, body setup as physics jobs relation policy, pool release and cell math as Slang jobs (K0–K4, S0–S4, I0–I2, P0–P4, B0–B1 implemented) |
 
 ## Engine crates
 
@@ -40,6 +41,7 @@ Start reading at [docs/spec/00-overview.md](docs/spec/00-overview.md).
 | [`crates/se-font`](crates/se-font/src/lib.rs) | SDF atlases (U0): fonts and SVG-path icons through msdfgen + FreeType into packed MTSDF atlases with metrics and kerning, cached on disk ([spec 11 §5](docs/spec/11-geometry-ui.md)) |
 | [`crates/se-ui`](crates/se-ui/src/lib.rs) | UI (U4–U6): the UI module (`UiRect`, `UiNode`, `UiLayout`, `UiStyle`, `UiText`, `UiIcon`, `UiImage`, `ui_layout`), screens from `ui/*.ron`, text helpers for jobs, `set_text`, `find` ([spec 11 §6](docs/spec/11-geometry-ui.md)) |
 | [`crates/se-nav`](crates/se-nav/src/lib.rs) | Navigation (N0–N4): navmeshes from `maps/*.ron`, the nav module (`NavAgent`, `NavPath`, `NavCrowd`; jobs `nav_plan`, `nav_steer`, `nav_crowd`), a reference A* ([spec 13](docs/spec/13-navigation.md)) |
+| [`crates/se-app`](crates/se-app/src/lib.rs) | App shell (K2): `App::open` / `run` load a project with its modules (atlases, generated meshes, the active map's navmesh, native `ModuleHost`s), build and solve, open the window or an offscreen target, step at a fixed rate, write `Viewport` and `EngineStats`, render from the `Camera` singleton; common command line (`--set`, `--var`, `--opt`, `--offscreen`, `--capture`, `--report`); the geowars and towers examples are data only ([spec 14](docs/spec/14-engine-shape.md)) |
 | [`crates/se-import`](crates/se-import/src/lib.rs) | Asset import through Assimp (glTF, FBX, OBJ, Collada, PLY, STL): meshes, materials and node hierarchies into fabric assets; spawning models ([spec 07 §7.1](docs/spec/07-rendering.md)) |
 
 ```powershell
@@ -52,10 +54,10 @@ cargo run -p se-exec --release --example frame_bench       # M3: parallel frames
 cargo run -p se-fabric --release --example migrate_bench  # M5b/M5c: config-reload migration (copying and in place), 1M instances
 cargo run -p se-exec --release --example boids_bench      # M6: 100k boids, neighbor queries (`-- profile`: 1-thread breakdown, `-- frozen`: in-place index updates)
 cargo run -p se-render --release --example scene_demo     # M8a: 1M rendered instances (`-- --overview`, `-- --stats`, `-- --offscreen --frames 300 --capture scene.png`)
-cargo run -p se-render --release --example towers         # N3: tower-defense navigation stress test (`-- --map maze --rate 200 --interval 0.5 --agents 6000`)
-cargo run -p se-render --release --example geowars        # G7/U6: Geometry Wars-style shooter, local co-op (Enter / pad Start to join), AI attract mode, SDF HUD (`-- --offscreen --frames 3600 --capture geowars.png`, `--nohud`)
+cargo run -p se-app --release --example towers            # N3/K3: tower-defense navigation stress test (`-- --var map=maze --set waves.rate=200 --set waves.rate_growth=0 --set level.interval=0.5 --set level.max_agents=6000 --report`)
+cargo run -p se-app --release --example geowars           # G7/U6/K3: Geometry Wars-style shooter, local co-op (Enter / pad Start to join), AI attract mode, SDF HUD (`-- --offscreen --frames 3600 --capture geowars.png --report`, `--noscreens`)
 cargo run -p se-exec --release --example anim_bench       # A1/TQ4: 100k values by animators vs. tracks (routing cost)
-cargo run -p se-physics --release --example physics_demo  # P1: 20-row box pyramid + 10k spheres, simulated and rendered (`-- --spheres N --threads N`)
+cargo run -p se-physics --release --example physics_demo  # P1/K4: 20-row box pyramid + 10k spheres, ragdolls, cars, rocks on the app shell (`-- --var spheres=N --threads N --report`)
 ```
 
 ## Toolchain

@@ -21,22 +21,36 @@ pub fn module_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("physics")
 }
 
-/// The physics jobs (build them with the project's own jobs).
-pub fn job_file() -> PathBuf {
-    module_dir().join("jobs/physics.slang")
+/// The physics module's job files (body setup and the solver; build them with the project's own
+/// jobs). Projects on the app shell get them from `module.ron`.
+pub fn job_files() -> Vec<PathBuf> {
+    ["jobs/setup.slang", "jobs/physics.slang"].iter().map(|f| module_dir().join(f)).collect()
 }
 
-/// Sets the physics uniforms: gravity, the largest bounding radius of any body that can move (it
-/// bounds the broadphase query box; pairs of larger bodies with larger statics would be missed) and
-/// of any static body (continuous collision queries the static grid with it).
-pub fn configure(ex: &mut se_exec::Executor, gravity: [f32; 3], max_radius: f32, max_static_radius: f32) -> Result<(), String> {
-    let e = |x: se_exec::ExecError| x.to_string();
-    let j = ex.job_id("integrate_velocities").map_err(e)?;
-    ex.set_uniform(j, "gravity", gravity).map_err(e)?;
-    let j = ex.job_id("find_pairs").map_err(e)?;
-    ex.set_uniform(j, "max_radius", max_radius).map_err(e)?;
-    let j = ex.job_id("finalize").map_err(e)?;
-    ex.set_uniform(j, "max_static_radius", max_static_radius).map_err(e)?;
+/// Sets the physics world (`PhysicsWorld`, spec 14 S3): gravity, the largest bounding radius of
+/// any body that can move (it bounds the broadphase query box; pairs of larger bodies with larger
+/// statics would be missed) and of any static body (continuous collision queries the static grid
+/// with it). Spawns the world singleton when no host did (projects without the gameplay install);
+/// the defaults are (0, -10, 0), 1 and 100.
+pub fn configure(rt: &mut se_exec::runtime::Runtime, gravity: [f32; 3], max_radius: f32, max_static_radius: f32) -> Result<(), String> {
+    let f = rt.fabric();
+    let c = f.schema().find_component("PhysicsWorld").ok_or("no PhysicsWorld: add the physics module")?;
+    let fr = |n: &str| f.field(&format!("PhysicsWorld.{n}")).ok_or_else(|| format!("no PhysicsWorld.{n}"));
+    let (g, mr, ms) = (fr("gravity")?, fr("max_radius")?, fr("max_static_radius")?);
+    let h = match rt.executor().global(c).filter(|&h| rt.fabric().is_alive(h)) {
+        Some(h) => h,
+        None => {
+            let p = rt.fabric().schema().find_pattern("physics_world").ok_or("no pattern physics_world")?;
+            let mut ids = Vec::new();
+            rt.fabric_mut().spawn(p, 1, |r| ids.extend(r)).map_err(|e| format!("{e:?}"))?;
+            let h = rt.fabric().handle(ids[0]);
+            rt.executor_mut().set_global(c, h);
+            h
+        }
+    };
+    rt.write(h.id(), g, gravity);
+    rt.write(h.id(), mr, max_radius);
+    rt.write(h.id(), ms, max_static_radius);
     Ok(())
 }
 
@@ -171,6 +185,7 @@ pub struct Fields {
     friction: FieldRef,
     restitution: FieldRef,
     group: FieldRef,
+    density: FieldRef,
     hull: Option<(u32, FieldRef, FieldRef, FieldRef)>,
     kinematic: Option<u32>,
     inv_mass: Option<FieldRef>,
@@ -192,6 +207,7 @@ impl Fields {
             friction: r("Collider.friction"),
             restitution: r("Collider.restitution"),
             group: r("Collider.group"),
+            density: r("Collider.density"),
             hull: f.schema().find_component("Hull").map(|c| (c, r("Hull.count"), r("Hull.inner"), r("Hull.points"))),
             inv_mass: f.field("Mass.inv_mass"),
             inv_inertia: f.field("Mass.inv_inertia"),
@@ -202,13 +218,16 @@ impl Fields {
         }
     }
 
-    /// Writes transform, collider and (if the instance has `Mass`) mass properties.
+    /// Writes transform and collider (shape, extent, density). The bounding radius and the mass
+    /// properties follow in the physics module's `body_setup` jobs (spec 14 S3); hulls and
+    /// kinematic bodies are set up here.
     pub fn write(&self, f: &mut Fabric, id: u32, d: &BodyDef) {
         f.write(id, self.pos, d.pos);
         f.write(id, self.rot, d.rot);
         f.write(id, self.shape, d.shape.code());
         f.write(id, self.extent, d.shape.extent());
-        f.write(id, self.radius, d.shape.radius());
+        f.write(id, self.radius, if matches!(d.shape, Shape::Hull(_)) { d.shape.radius() } else { 0.0 });
+        f.write(id, self.density, d.density);
         f.write(id, self.friction, d.friction);
         f.write(id, self.restitution, d.restitution);
         f.write(id, self.group, d.group);
@@ -237,6 +256,12 @@ impl Fields {
             let state: [f32; 16] = [v[0], v[1], v[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
             f.write(id, self.body.unwrap(), state);
         } else if self.mass.is_some_and(|m| f.has(id, m)) && d.density > 0.0 {
+            let v = d.velocity;
+            let state: [f32; 16] = [v[0], v[1], v[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            f.write(id, self.body.unwrap(), state);
+            if !matches!(d.shape, Shape::Hull(_)) {
+                return;
+            }
             let (m, i) = d.shape.mass_properties(d.density);
             let ii = i.map(|x| 1.0 / x);
             f.write(id, self.inv_mass.unwrap(), 1.0 / m);

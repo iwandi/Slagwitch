@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The input module (spec 14 §6): the raw device state the app writes before every frame, read by
+// the gameplay module's input jobs through `Global<InputDevices>`.
+Module(name: "input", requires: ["core"])

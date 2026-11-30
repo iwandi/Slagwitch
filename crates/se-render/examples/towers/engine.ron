@@ -1,3 +1,0 @@
-#![enable(implicit_some, unwrap_newtypes)]
-// the render, gameplay, UI and nav modules (specs 07, 10, 11, 13)
-Engine(modules: ["../../render", "../../../se-game/gameplay", "../../../se-ui/ui", "../../../se-nav/nav"])

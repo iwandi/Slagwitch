@@ -312,6 +312,16 @@ public struct Lookup<C : IComponent>
         l1 = stream_l1;
     }
 
+    // From the fabric view (spec 14 §8, B0): C's L1 block and epoch come from the fabric table.
+    public __init(StructuredBuffer<uint> words, uint block_shift, uint generation_l1, StructuredBuffer<uint> table)
+    {
+        w = words;
+        shift = block_shift;
+        gen_l1 = generation_l1;
+        l1 = table[FAB_TABLE_WORDS * C.id()];
+        epoch = table[FAB_TABLE_WORDS * C.id() + 1u];
+    }
+
     // Handle of instance `id` (e.g. a Region neighbor), INSTANCE_NULL if it is not alive.
     public uint64_t handle_of(uint id) { return fab_handle(w, shift, gen_l1, id); }
 
@@ -397,6 +407,12 @@ public struct RWLookup<C : IComponent>
         gen_l1 = generation_l1;
         epoch = struct_epoch;
         l1 = stream_l1;
+    }
+
+    // From the fabric view (spec 14 §8, B0).
+    public __init(StructuredBuffer<uint> words, RWStructuredBuffer<uint> rwords, uint block_shift, uint generation_l1, StructuredBuffer<uint> table)
+    {
+        this = RWLookup<C>(words, rwords, block_shift, generation_l1, table[FAB_TABLE_WORDS * C.id() + 1u], table[FAB_TABLE_WORDS * C.id()]);
     }
 
     bool locate(uint64_t h, out uint bw, out uint slot)
@@ -529,12 +545,20 @@ public static const uint WCMD_PUSH = 4u;
 public static const uint WCMD_CLEAR = 5u;
 public static const uint WCMD_REMOVE_AT = 6u;
 public static const uint WCMD_SPAWN = 7u;
-public static const uint WCMD_CLOCK_SCALE = 8u;
-public static const uint WCMD_CLOCK_PAUSE = 9u;
+// 8, 9: clock requests before spec 14 P1 (clocks are ClockControl data now)
 public static const uint WCMD_SPAWN_TEMPLATE = 10u;
 public static const uint WCMD_SET = 11u;
 public static const uint WCMD_ATTACH = 12u;
 public static const uint WCMD_DETACH = 13u;
+// words per component in the fabric table `ftab` (spec 14 §8): L1 block, structural epoch, asset
+// index block, handle of the global singleton holding the component (low, high)
+public static const uint FAB_TABLE_WORDS = 5u;
+// the global singleton holding component C (INSTANCE_NULL if none), from the fabric table
+public uint64_t fab_global<C : IComponent>(StructuredBuffer<uint> table)
+{
+    uint k = FAB_TABLE_WORDS * C.id() + 3u;
+    return uint64_t(table[k]) | (uint64_t(table[k + 1u]) << 32);
+}
 // id of provisional handles returned by WorldCommands.spawn (in the never-used last id page)
 public static const uint FAB_PROVISIONAL_ID = 0xFFFFFFFEu;
 
@@ -618,23 +642,6 @@ public struct WorldCommands
         if (begin(WCMD_ADD, C.id(), h, C.words(), at))
             C.store(w, at + 4u, v);
     }
-    // Clocks (spec 09 §3, TQ1): sets the time scale of clock `clock` (a CLOCK_* constant or a
-    // project clock id) against its parent, from the next frame on; game code triggers bullet time
-    // with it. Requests apply in record order (the last one wins); the real clock, unknown clocks
-    // and negative or non-finite scales are ignored.
-    public void set_clock_scale(uint clock, float scale)
-    {
-        uint at;
-        if (begin(WCMD_CLOCK_SCALE, clock, INSTANCE_NULL, 1u, at))
-            w[at + 4u] = asuint(scale);
-    }
-    // Pauses or resumes clock `clock` (and the clocks under it) from the next frame on.
-    public void pause_clock(uint clock, bool paused)
-    {
-        uint at;
-        if (begin(WCMD_CLOCK_PAUSE, clock, INSTANCE_NULL, 1u, at))
-            w[at + 4u] = paused ? 1u : 0u;
-    }
     // Spawns an instance of `pattern` (a PATTERN_* constant from schema.slang) with schema
     // defaults at the sync point (P1, spec 08 §4.5). Returns a provisional handle that later
     // records of this slot may name (add_value, push_value, ...); it is resolved at the sync
@@ -670,6 +677,16 @@ public struct WorldCommands
         if (begin(WCMD_SET, field, h, 4u, at)) { w[at + 4u] = asuint(v.x); w[at + 5u] = asuint(v.y); w[at + 6u] = asuint(v.z); w[at + 7u] = asuint(v.w); }
     }
     public void set(uint64_t h, uint field, uint v) { uint at; if (begin(WCMD_SET, field, h, 1u, at)) w[at + 4u] = v; }
+    // `n` (<= 16) raw words of field `field` (template and pool values from asset blobs, P4)
+    public void set_words(uint64_t h, uint field, uint n, uint4 a, uint4 b, uint4 c, uint4 d)
+    {
+        uint at;
+        if (n == 0u || n > 16u || !begin(WCMD_SET, field, h, n, at))
+            return;
+        uint4 q[4] = { a, b, c, d };
+        for (uint k = 0u; k < n; ++k)
+            w[at + 4u + k] = q[k >> 2][k & 3u];
+    }
     public void set(uint64_t h, uint field, int v) { uint at; if (begin(WCMD_SET, field, h, 1u, at)) w[at + 4u] = asuint(v); }
     public void set(uint64_t h, uint field, uint64_t v) { uint at; if (begin(WCMD_SET, field, h, 2u, at)) { w[at + 4u] = uint(v); w[at + 5u] = uint(v >> 32); } }
     public void set(uint64_t h, uint field, uint2 v) { uint at; if (begin(WCMD_SET, field, h, 2u, at)) { w[at + 4u] = v.x; w[at + 5u] = v.y; } }
@@ -696,54 +713,23 @@ public static const uint INPUT_RELEASED = 4u;
 
 // A scope's handle table (§7.2), written by the host: the global (h[0]), the teams, or the
 // player slots (`mask`: occupied slots).
-public struct ScopeTable
-{
-    public uint64_t h[8];
-    public uint n;
-    public uint mask;
-};
-
-// `Global<C>`: component C of the global singleton.
+// `Global<C>`: component C of the global singleton holding it (spec 10 §7.2; its handle is in the
+// fabric table, spec 14 §7).
 public struct Global<C : IComponent>
 {
-    Lookup<C> l;
     uint64_t h;
-    public __init(Lookup<C> lookup, ScopeTable t) { l = lookup; h = t.h[0]; }
-    public uint64_t handle() { return h; }
-    public bool get(out C v) { return l.get(h, v); }
-    public C value() { C v; l.get(h, v); return v; }
-};
-
-// `Teams<C>`: component C of each team singleton, by team index.
-public struct Teams<C : IComponent>
-{
-    Lookup<C> l;
-    ScopeTable t;
-    public __init(Lookup<C> lookup, ScopeTable table) { l = lookup; t = table; }
-    public uint count() { return t.n; }
-    public uint64_t handle(uint k) { return k < t.n ? t.h[k] : INSTANCE_NULL; }
-    public bool get(uint k, out C v) { return l.get(handle(k), v); }
-};
-
-// `Players<C>`: component C of each joined player, by slot.
-public struct Players<C : IComponent>
-{
-    Lookup<C> l;
-    ScopeTable t;
-    public __init(Lookup<C> lookup, ScopeTable table) { l = lookup; t = table; }
-    public uint count() { return countbits(t.mask); }
-    // the i-th occupied slot
-    public uint slot(uint i)
+    bool found;
+    C v; // read once per batch: a global's value does not change within a phase that reads it
+    public __init(Lookup<C> lookup, StructuredBuffer<uint> table)
     {
-        uint m = t.mask;
-        for (uint k = 0u; k < i; ++k)
-            m &= m - 1u;
-        return m == 0u ? 8u : firstbitlow(m);
+        h = fab_global<C>(table);
+        found = lookup.get(h, v);
     }
-    public bool has(uint s) { return s < 8u && ((t.mask >> s) & 1u) != 0u; }
-    public uint64_t handle(uint s) { return has(s) ? t.h[s] : INSTANCE_NULL; }
-    public bool get(uint s, out C v) { return l.get(handle(s), v); }
+    public uint64_t handle() { return h; }
+    public bool get(out C value) { value = v; return found; }
+    public C value() { return v; }
 };
+
 
 // `[Parent("Child.ref")] Parent<C>`: component C of the instance the slot's InstanceRef field
 // names (relation child -> parent, §8.3), resolved by the glue.
@@ -867,6 +853,251 @@ public uint fab_cell_lower_bound(StructuredBuffer<uint4> cells, uint n, uint64_t
     return lo;
 }
 
+// ---- spatial domains (spec 02 §5, M6a–M6c; one generic index, spec 14 §5 S1) -------------------
+// A domain's bounds as compile-time constants (codegen emits `Domain_<name>`), so the generic
+// index below specializes to the same code a hand-written one would be.
+public interface IDomain
+{
+    static float3 lo();   // minimum corner (unused axes 0)
+    static float size();  // cell size
+    static uint3 dims();  // cells per axis (unused axes 1)
+};
+
+// The index of one N-dimensional domain (N = 2 or 3): a run-length cell table sorted by row-major
+// cell index (or a dense table), the entries' ids and keys. Codegen emits `Region_<domain>` around
+// it with its snapshot columns.
+public struct RegionIndex<let N : int, D : IDomain>
+{
+    StructuredBuffer<uint4> cells; // (index lo, index hi, first, count), sorted by row-major cell index
+    StructuredBuffer<uint2> dense; // (first, count) for every cell, if ndense > 0
+    StructuredBuffer<uint> ids;
+    StructuredBuffer<vector<float, N>> keys;
+    uint ncells;
+    uint ndense;
+    uint nentries;
+
+    public __init(StructuredBuffer<uint4> cells_, StructuredBuffer<uint2> dense_, StructuredBuffer<uint> ids_,
+                  StructuredBuffer<vector<float, N>> keys_, uint ncells_, uint ndense_, uint nentries_)
+    {
+        cells = cells_;
+        dense = dense_;
+        ids = ids_;
+        keys = keys_;
+        ncells = ncells_;
+        ndense = ndense_;
+        nentries = nentries_;
+    }
+    public uint count() { return nentries; }
+    public uint id(uint k) { return ids[k]; }
+    public vector<float, N> key(uint k) { return keys[k]; }
+    // row-major index of a cell
+    public uint64_t index(uint3 c) { return uint64_t(c.x) + uint64_t(D.dims().x) * (uint64_t(c.y) + uint64_t(D.dims().y) * uint64_t(c.z)); }
+    // first entry of the first cell with index >= i (nentries if none)
+    public uint start(uint64_t i)
+    {
+        if (ndense > 0u)
+            return i < uint64_t(ndense) ? dense[uint(i)].x : nentries;
+        uint k = fab_cell_lower_bound(cells, ncells, i);
+        return k < ncells ? cells[k].z : nentries;
+    }
+    // entries [first, first + count) of one cell
+    public bool cell(uint3 c, out uint first, out uint count)
+    {
+        uint64_t i = index(c);
+        first = start(i);
+        count = start(i + 1ull) - first;
+        return count > 0u;
+    }
+    // entries whose key lies within `radius` of `center`
+    public RegionQuery<N, D> sphere(vector<float, N> center, float radius) { return RegionQuery<N, D>(this, center, center, radius); }
+    // entries whose key lies in the box [a, b]
+    public RegionQuery<N, D> box(vector<float, N> a, vector<float, N> b) { return RegionQuery<N, D>(this, a, b, -1.0); }
+    // the k (<= 16) entries nearest to `center` within `max_radius`, nearest first; the instance
+    // `exclude` (e.g. the caller's own id) is skipped; ties keep the earlier visited entry
+    public RegionNearest nearest(vector<float, N> center, uint k, float max_radius, uint exclude)
+    {
+        RegionNearest r;
+        r.n = 0u;
+        uint kk = min(k, 16u);
+        if (kk == 0u)
+            return r;
+        float r2 = max_radius * max_radius;
+        RegionQuery<N, D> q = RegionQuery<N, D>(this, center, center, max_radius);
+        uint first, last;
+        while (q.next_range(first, last))
+        {
+            for (uint i = first; i < last; ++i)
+            {
+                if (ids[i] == exclude)
+                    continue;
+                vector<float, N> d = keys[i] - center;
+                float dd = d[0] * d[0];
+                for (int a = 1; a < N; ++a)
+                    dd += d[a] * d[a];
+                if (dd > r2 || (r.n == kk && dd >= r.d2[kk - 1u]))
+                    continue;
+                uint j = r.n < kk ? r.n : kk - 1u;
+                if (r.n < kk)
+                    r.n += 1u;
+                while (j > 0u && r.d2[j - 1u] > dd)
+                {
+                    r.d2[j] = r.d2[j - 1u];
+                    r.e[j] = r.e[j - 1u];
+                    j -= 1u;
+                }
+                r.d2[j] = dd;
+                r.e[j] = i;
+            }
+        }
+        return r;
+    }
+};
+
+// The row-major cell index of a key (spec 14 S4): the generated `spatial.<domain>.cells` jobs
+// write it into SpatialCell_<domain>.cell, the index build reads it.
+public uint64_t region_cell<let N : int, D : IDomain>(vector<float, N> key)
+{
+    float inv = 1.0 / D.size();
+    uint3 c = uint3(0u);
+    for (int a = 0; a < N; ++a)
+        c[a] = fab_cell_coord(key[a], D.lo()[a], inv, D.dims()[a]);
+    return uint64_t(c.x) + uint64_t(D.dims().x) * (uint64_t(c.y) + uint64_t(D.dims().y) * uint64_t(c.z));
+}
+
+// Result of `nearest`: entries (indices into the region) and squared distances.
+public struct RegionNearest
+{
+    uint n;
+    uint e[16];
+    float d2[16];
+    public uint count() { return n; }
+    public uint entry(uint i) { return e[min(i, 15u)]; }
+    public float dist2(uint i) { return d2[min(i, 15u)]; }
+};
+
+// Iterates the rows of cells (along x; rows y then z ascending) overlapping a sphere or box. A
+// row's cells are contiguous entries, so `next_range` yields one entry range per row (the caller
+// tests the entries); rows that cannot hold a match are skipped. `next` yields matching entries.
+public struct RegionQuery<let N : int, D : IDomain>
+{
+    RegionIndex<N, D> r;
+    vector<float, N> qlo;
+    vector<float, N> qhi;
+    vector<float, N> c;
+    float r2;
+    uint3 lo;
+    uint3 hi;
+    uint3 at;
+    uint k;
+    uint end;
+    bool done;
+
+    // radius >= 0: sphere around a == b; radius < 0: box [a, b]
+    public __init(RegionIndex<N, D> region, vector<float, N> a, vector<float, N> b, float radius)
+    {
+        r = region;
+        c = a;
+        r2 = radius < 0.0 ? -1.0 : radius * radius;
+        float e = max(radius, 0.0);
+        qlo = a - e;
+        qhi = b + e;
+        float inv = 1.0 / D.size();
+        lo = uint3(0u);
+        hi = uint3(0u);
+        for (int x = 0; x < N; ++x)
+        {
+            lo[x] = fab_cell_coord(qlo[x], D.lo()[x], inv, D.dims()[x]);
+            hi[x] = fab_cell_coord(qhi[x], D.lo()[x], inv, D.dims()[x]);
+        }
+        at = lo;
+        k = 0u;
+        end = 0u;
+        done = false;
+    }
+
+    [mutating]
+    public bool next_range(out uint first, out uint last)
+    {
+        // conservative culling: float rounding of cell coordinates
+        float pad = D.size() / 16.0;
+        while (!done)
+        {
+            uint3 p = at;
+            // the next row: y, then z
+            at.y += 1u;
+            if (at.y > hi.y)
+            {
+                at.y = lo.y;
+                at.z += 1u;
+                if (N < 3 || at.z > hi.z)
+                    done = true;
+            }
+            // cull rows of spheres by their distance in y (and z); edge cells are open
+            if (r2 >= 0.0)
+            {
+                float dd = 0.0;
+                for (int x = 1; x < N; ++x)
+                {
+                    float b0 = p[x] == 0u ? -3.0e38 : D.lo()[x] + float(p[x]) * D.size() - pad;
+                    float b1 = p[x] + 1u >= D.dims()[x] ? 3.0e38 : D.lo()[x] + float(p[x] + 1u) * D.size() + pad;
+                    float t = max(max(b0 - c[x], c[x] - b1), 0.0);
+                    dd += t * t;
+                }
+                if (dd > r2)
+                    continue;
+            }
+            uint s = r.start(r.index(uint3(lo.x, p.y, p.z)));
+            uint e = r.start(r.index(uint3(hi.x, p.y, p.z)) + 1ull);
+            if (e > s)
+            {
+                first = s;
+                last = e;
+                return true;
+            }
+        }
+        first = 0u;
+        last = 0u;
+        return false;
+    }
+
+    // next matching entry; false when done
+    [mutating]
+    public bool next(out uint e)
+    {
+        while (true)
+        {
+            if (k < end)
+            {
+                uint i = k;
+                k += 1u;
+                vector<float, N> p = r.keys[i];
+                bool hit;
+                if (r2 >= 0.0)
+                {
+                    vector<float, N> d = p - c;
+                    float dd = d[0] * d[0];
+                    for (int x = 1; x < N; ++x)
+                        dd += d[x] * d[x];
+                    hit = dd <= r2;
+                }
+                else
+                    hit = all(p >= qlo) && all(p <= qhi);
+                if (hit)
+                {
+                    e = i;
+                    return true;
+                }
+                continue;
+            }
+            if (!next_range(k, end))
+            {
+                e = 0u;
+                return false;
+            }
+        }
+    }
+};
+
 // ---- asset blobs (spec 09 §4.4, A0) ---------------------------------------------------------------
 // Asset<T>: read-only blobs of an asset type T (schema `assets`), stored in the fabric (index
 // block per type, blobs in slabs or blocks of their own) and read through the arena words, on the
@@ -885,6 +1116,14 @@ public struct Asset<T : IComponent>
         w = words;
         shift = block_shift;
         ix = index_block << block_shift;
+    }
+
+    // From the fabric view (spec 14 §8, B0): T's index block comes from the fabric table.
+    public __init(StructuredBuffer<uint> words, uint block_shift, StructuredBuffer<uint> table)
+    {
+        w = words;
+        shift = block_shift;
+        ix = table[FAB_TABLE_WORDS * T.id() + 2u] << block_shift;
     }
 
     // number of blobs of this type
@@ -1015,4 +1254,327 @@ public float4 fab_quat_slerp(float4 a, float4 b, float s)
     float th = acos(c);
     float sn = sin(th);
     return (a * sin((1.0 - s) * th) + b * sin(s * th)) / sn;
+}
+
+// ---- animation channels, generic (spec 09 §4, spec 14 §5 S2) ------------------------------------
+// One channel `C.f` is a type conforming to IAnimChannel (codegen emits `AnimChannel_C_f`): its
+// value type, clip key asset and contribution command, and the value arithmetic of its
+// interpolation. Sampling, animators, tracks and the layered blend are written once, below.
+public interface IAnimChannel
+{
+    associatedtype V;
+    associatedtype Key : IComponent;
+    associatedtype Contribution : IComponent;
+    static uint channel();
+    static bool cubic();
+    static float key_t(Key k);
+    static V key_v(Key k);
+    static uint key_event(Key k);
+    // interpolation between two values (s in [0, 1]); value arithmetic for Hermite curves and blends
+    static V mix(V a, V b, float s);
+    // a crossfade's mix (stepped values switch halfway)
+    static V fade(V a, V b, float s);
+    static V add(V a, V b);
+    static V sub(V a, V b);
+    static V scale(V a, float s);
+    static V zero();
+    static Contribution contribution(uint64_t target, V value, float weight, uint layer, uint mode);
+    static V c_value(Contribution c);
+    static float c_weight(Contribution c);
+    static uint c_layer(Contribution c);
+    static uint c_mode(Contribution c);
+};
+
+// Rotation channels (F32x4 quaternions) add their conversions to quaternions.
+public interface IAnimRotation : IAnimChannel
+{
+    static float4 quat(V v);
+    static V from_quat(float4 q);
+};
+
+// The play state animators and tracks share (their components' fields, copied by the wrappers).
+public struct AnimPlay
+{
+    public uint clip;
+    public float time;
+    public float speed;
+    public float weight;
+    public uint clock;
+    public uint wrap;
+    public uint next;      // animators: the clip crossfaded into (ANIM_NONE: none)
+    public float next_time;
+    public float fade;
+    public float fade_t;
+};
+
+// Where an advance crossed keys (for event records): the clip, its position before and the move.
+public struct AnimCrossing
+{
+    public uint clip;
+    public float p0;
+    public float d;
+    public float len;
+};
+
+// clip length: the time of its last key
+public float anim_length<C : IAnimChannel>(Asset<C.Key> clips, uint clip)
+{
+    uint cnt = clips.count(clip);
+    return cnt == 0u ? 0.0 : C.key_t(clips.get(clip, cnt - 1u));
+}
+
+// value of clip `clip` at clip time `at` (keys sorted by time; held before the first and after the last)
+public C.V anim_sample<C : IAnimChannel>(Asset<C.Key> clips, uint clip, float at)
+{
+    uint cnt = clips.count(clip);
+    C.Key a = clips.get(clip, 0u);
+    if (cnt <= 1u || at <= C.key_t(a))
+        return C.key_v(a);
+    C.Key b = clips.get(clip, cnt - 1u);
+    if (at >= C.key_t(b))
+        return C.key_v(b);
+    uint lo = 0u;
+    uint hi = cnt - 1u;
+    while (hi - lo > 1u)
+    {
+        uint mid = (lo + hi) >> 1;
+        if (C.key_t(clips.get(clip, mid)) <= at)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    a = clips.get(clip, lo);
+    b = clips.get(clip, hi);
+    float ta = C.key_t(a);
+    float tb = C.key_t(b);
+    if (!C.cubic())
+        return C.mix(C.key_v(a), C.key_v(b), (at - ta) / max(tb - ta, 1.0e-20));
+    // Catmull-Rom on uneven key times: tangents from the neighbors (one-sided at the ends)
+    C.Key p = clips.get(clip, lo > 0u ? lo - 1u : lo);
+    C.Key q = clips.get(clip, min(hi + 1u, cnt - 1u));
+    float h = max(tb - ta, 1.0e-20);
+    float s = (at - ta) / h;
+    float s2 = s * s;
+    float s3 = s2 * s;
+    C.V ma = C.scale(C.sub(C.key_v(b), C.key_v(p)), h / max(tb - C.key_t(p), 1.0e-20));
+    C.V mb = C.scale(C.sub(C.key_v(q), C.key_v(a)), h / max(C.key_t(q) - ta, 1.0e-20));
+    return C.add(C.add(C.add(C.scale(C.key_v(a), 2.0 * s3 - 3.0 * s2 + 1.0), C.scale(ma, s3 - 2.0 * s2 + s)), C.scale(C.key_v(b), 3.0 * s2 - 2.0 * s3)),
+                 C.scale(mb, s3 - s2));
+}
+
+// The k-th key of `clip` if moving from position p0 by d crosses it and it carries an event.
+public bool anim_event_key<C : IAnimChannel>(Asset<C.Key> clips, AnimCrossing x, uint wrap, uint k, out uint event, out float t)
+{
+    C.Key key = clips.get(x.clip, k);
+    event = C.key_event(key);
+    t = C.key_t(key);
+    return event != 0u && fab_anim_crossed(x.p0, x.d, t, x.len, wrap);
+}
+
+// Advances an animator on its clock and samples its clip (crossfading into `next` over `fade`
+// seconds of its clock when set): the animator path's contribution, and where it crossed keys
+// (the clip that dominates the mix).
+public C.Contribution anim_animator<C : IAnimChannel>(inout AnimPlay an, Asset<C.Key> clips, Frame frame, uint64_t target, out AnimCrossing x)
+{
+    float len = anim_length<C>(clips, an.clip);
+    float dc = frame.dt_of(an.clock);
+    float d = dc * an.speed;
+    float p0 = an.time;
+    an.time = fab_anim_advance(p0, d, len, an.wrap);
+    bool fading = an.next != ANIM_NONE;
+    float s = 0.0;
+    float nlen = 0.0;
+    float np0 = 0.0;
+    if (fading)
+    {
+        nlen = anim_length<C>(clips, an.next);
+        np0 = an.next_time;
+        an.next_time = fab_anim_advance(np0, d, nlen, an.wrap);
+        an.fade_t += abs(dc);
+        s = an.fade > 0.0 ? min(an.fade_t / an.fade, 1.0) : 1.0;
+    }
+    x.d = d;
+    if (fading && s >= 0.5)
+    {
+        x.clip = an.next;
+        x.p0 = np0;
+        x.len = nlen;
+    }
+    else
+    {
+        x.clip = an.clip;
+        x.p0 = p0;
+        x.len = len;
+    }
+    C.V value = anim_sample<C>(clips, an.clip, fab_anim_local(an.time, len, an.wrap));
+    bool has = clips.count(an.clip) > 0u;
+    if (fading && clips.count(an.next) > 0u)
+    {
+        C.V v = anim_sample<C>(clips, an.next, fab_anim_local(an.next_time, nlen, an.wrap));
+        value = has ? C.fade(value, v, s) : v;
+        has = true;
+    }
+    if (fading && s >= 1.0)
+    {
+        an.clip = an.next;
+        an.time = an.next_time;
+        an.next = ANIM_NONE;
+        an.next_time = 0.0;
+        an.fade_t = 0.0;
+    }
+    return C.contribution(target, value, has ? an.weight : 0.0, 0u, 0u);
+}
+
+// starts a crossfade into clip `clip` over `fade` seconds of the animator's clock
+public void anim_crossfade(inout AnimPlay an, uint clip, float fade)
+{
+    an.next = clip;
+    an.next_time = 0.0;
+    an.fade = fade;
+    an.fade_t = 0.0;
+}
+
+// Advances a track; false if its clip is empty (no contribution), else its contribution.
+public bool anim_track<C : IAnimChannel>(inout AnimPlay tr, Asset<C.Key> clips, Frame frame, uint64_t target, uint layer, uint mode,
+                                         out C.Contribution c, out AnimCrossing x)
+{
+    float len = anim_length<C>(clips, tr.clip);
+    float d = frame.dt_of(tr.clock) * tr.speed;
+    float p0 = tr.time;
+    tr.time = fab_anim_advance(p0, d, len, tr.wrap);
+    x.clip = tr.clip;
+    x.p0 = p0;
+    x.d = d;
+    x.len = len;
+    c = C.contribution(target, C.zero(), 0.0, layer, mode);
+    if (clips.count(tr.clip) == 0u)
+        return false;
+    c = C.contribution(target, anim_sample<C>(clips, tr.clip, fab_anim_local(tr.time, len, tr.wrap)), tr.weight, layer, mode);
+    return true;
+}
+
+// The next layer above `layer` (the lowest when `first`); false when there is none.
+bool anim_next_layer<C : IAnimChannel>(Contributions<C.Contribution> c, bool first, uint layer, out uint next)
+{
+    bool any = false;
+    next = 0u;
+    for (uint k = 0u; k < c.count(); ++k)
+    {
+        uint l = C.c_layer(c.get(k));
+        if ((first || l > layer) && (!any || l < next))
+        {
+            next = l;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// Layered blend of contributions over `base` (spec 09 §4.3): layers in ascending `layer`; within a
+// layer the ANIM_BLEND contributions' weighted average replaces the value by their total weight (at
+// most 1), then ANIM_ADD ones are added. Record order, never a priority.
+public C.V anim_blend_linear<C : IAnimChannel>(C.V base, Contributions<C.Contribution> c)
+{
+    C.V v = base;
+    uint layer = 0u;
+    bool first = true;
+    uint next;
+    while (anim_next_layer<C>(c, first, layer, next))
+    {
+        layer = next;
+        first = false;
+        C.V sum = C.zero();
+        C.V add = sum;
+        float w = 0.0;
+        for (uint k = 0u; k < c.count(); ++k)
+        {
+            C.Contribution e = c.get(k);
+            if (C.c_layer(e) != layer)
+                continue;
+            if (C.c_mode(e) == ANIM_ADD)
+                add = C.add(add, C.scale(C.c_value(e), C.c_weight(e)));
+            else
+            {
+                sum = C.add(sum, C.scale(C.c_value(e), C.c_weight(e)));
+                w += C.c_weight(e);
+            }
+        }
+        if (w > 0.0)
+            v = C.mix(v, C.scale(sum, 1.0 / w), min(w, 1.0));
+        v = C.add(v, add);
+    }
+    return v;
+}
+
+// Stepped values: per layer the heaviest contribution, once the layer weighs at least half; they
+// do not add.
+public C.V anim_blend_step<C : IAnimChannel>(C.V base, Contributions<C.Contribution> c)
+{
+    C.V v = base;
+    uint layer = 0u;
+    bool first = true;
+    uint next;
+    while (anim_next_layer<C>(c, first, layer, next))
+    {
+        layer = next;
+        first = false;
+        C.V best = v;
+        float bw = -1.0;
+        float w = 0.0;
+        for (uint k = 0u; k < c.count(); ++k)
+        {
+            C.Contribution e = c.get(k);
+            if (C.c_layer(e) != layer || C.c_mode(e) == ANIM_ADD)
+                continue;
+            w += C.c_weight(e);
+            if (C.c_weight(e) > bw)
+            {
+                bw = C.c_weight(e);
+                best = C.c_value(e);
+            }
+        }
+        if (min(w, 1.0) >= 0.5)
+            v = best;
+    }
+    return v;
+}
+
+// Rotations: a layer's blend is the normalized weighted quaternion sum (one hemisphere), slerped
+// in by its weight; ANIM_ADD rotations are applied after it.
+public C.V anim_blend_rotation<C : IAnimRotation>(C.V base, Contributions<C.Contribution> c)
+{
+    float4 v = C.quat(base);
+    uint layer = 0u;
+    bool first = true;
+    uint next;
+    while (anim_next_layer<C>(c, first, layer, next))
+    {
+        layer = next;
+        first = false;
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        float4 add = float4(0.0, 0.0, 0.0, 1.0);
+        float w = 0.0;
+        for (uint k = 0u; k < c.count(); ++k)
+        {
+            C.Contribution e = c.get(k);
+            if (C.c_layer(e) != layer)
+                continue;
+            if (C.c_mode(e) == ANIM_ADD)
+                add = fab_quat_mul(fab_quat_slerp(float4(0.0, 0.0, 0.0, 1.0), C.quat(C.c_value(e)), C.c_weight(e)), add);
+            else
+            {
+                float4 q = C.quat(C.c_value(e));
+                if (w > 0.0 && dot(q, sum) < 0.0)
+                    q = -q; // one hemisphere
+                sum += q * C.c_weight(e);
+                w += C.c_weight(e);
+            }
+        }
+        if (w > 0.0 && dot(sum, sum) > 0.0)
+            v = fab_quat_slerp(v, normalize(sum), min(w, 1.0));
+        v = fab_quat_mul(add, v);
+        if (dot(v, v) > 0.0)
+            v = normalize(v);
+    }
+    return C.from_quat(v);
 }

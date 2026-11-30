@@ -27,8 +27,10 @@ pub fn entry_name(job: &JobDecl, s: Strategy) -> String {
 
 /// (type, name) of every argument, in order. Names are the binding contract with the glue:
 /// c<k> = column k, mask, x<j> = index for column component j, ids, u_<param>, count, id_start.
-/// Jobs with `Lookup<C>` parameters also take the arena words `fw`, the block shift `fshift`,
-/// the core generation stream's L1 block `fgen`, and `l_<param>`, the L1 block of C.
+/// Jobs with `Lookup<C>`, `RWLookup<C>`, `Asset<T>` or `[Handle]` parameters also take the fabric
+/// view (spec 14 §8, B0): the arena words `fw`, the block shift `fshift`, the core generation
+/// stream's L1 block `fgen` and the fabric table `ftab` (per component c: words 3c..3c+3 = its L1
+/// block, its structural epoch, its asset index block); the parameters build themselves from it.
 /// `CommandBuffer<E>` parameters take the batch's record segment `b_<param>`, its counter `bn_<param>` and
 /// capacity `bc_<param>`; an `Commands<E>` takes the sorted command stream `q_<param>` and per-slot
 /// first command `qf_<param>` and command count `qc_<param>`.
@@ -64,18 +66,10 @@ pub fn arguments(job: &JobDecl, s: Strategy) -> Vec<(String, String)> {
         a.push(("StructuredBuffer<uint>".into(), "fw".into()));
         a.push(("uint".into(), "fshift".into()));
         a.push(("uint".into(), "fgen".into()));
-        // per lookup: the L1 block of C and C's structural epoch (resolved references, 08 §4.3)
-        for (name, _) in &lookups {
-            a.push(("uint".into(), format!("l_{name}")));
-            a.push(("uint".into(), format!("e_{name}")));
-        }
+        a.push(("StructuredBuffer<uint>".into(), "ftab".into()));
     }
     if !rw.is_empty() {
         a.push(("RWStructuredBuffer<uint>".into(), "fwr".into()));
-        for (name, _) in &rw {
-            a.push(("uint".into(), format!("l_{name}")));
-            a.push(("uint".into(), format!("e_{name}")));
-        }
     }
     for (name, command, _) in job.buffers() {
         a.push((format!("RWStructuredBuffer<{command}>"), format!("b_{name}")));
@@ -107,10 +101,6 @@ pub fn arguments(job: &JobDecl, s: Strategy) -> Vec<(String, String)> {
         a.push(("StructuredBuffer<uint>".into(), format!("qf_{name}")));
         a.push(("StructuredBuffer<uint>".into(), format!("qc_{name}")));
     }
-    // Asset<T> (A0): the asset type's index block (read through the arena words `fw`)
-    for (name, _) in job.assets() {
-        a.push(("uint".into(), format!("ax_{name}")));
-    }
     for p in &job.params {
         if let ParamKind::Uniform { ty } = &p.kind {
             a.push((ty.clone(), format!("u_{}", p.name)));
@@ -136,10 +126,10 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
     let sig: Vec<String> = args.iter().map(|(t, n)| format!("{t} {n}")).collect();
     writeln!(out, "[noinline]\nvoid {}__batch({})\n{{", entry_name(job, s), sig.join(", ")).unwrap();
     for (name, comp) in job.lookups() {
-        writeln!(out, "    Lookup<{comp}> a_{name} = Lookup<{comp}>(fw, fshift, fgen, e_{name}, l_{name});").unwrap();
+        writeln!(out, "    Lookup<{comp}> a_{name} = Lookup<{comp}>(fw, fshift, fgen, ftab);").unwrap();
     }
     for (name, comp) in job.rw_lookups() {
-        writeln!(out, "    RWLookup<{comp}> a_{name} = RWLookup<{comp}>(fw, fwr, fshift, fgen, e_{name}, l_{name});").unwrap();
+        writeln!(out, "    RWLookup<{comp}> a_{name} = RWLookup<{comp}>(fw, fwr, fshift, fgen, ftab);").unwrap();
     }
     if let Some((name, _)) = job.world() {
         writeln!(out, "    WorldCommands a_{name} = WorldCommands(w_{name}, wn_{name}, wc_{name});").unwrap();
@@ -160,12 +150,16 @@ fn batch(out: &mut String, job: &JobDecl, s: Strategy) {
         writeln!(out, "    CommandBuffer<{command}> a_{name} = CommandBuffer<{command}>(b_{name}, bn_{name}, bc_{name});").unwrap();
     }
     for (name, ty) in job.assets() {
-        writeln!(out, "    Asset<{ty}> a_{name} = Asset<{ty}>(fw, fshift, ax_{name});").unwrap();
+        writeln!(out, "    Asset<{ty}> a_{name} = Asset<{ty}>(fw, fshift, ftab);").unwrap();
     }
-    // scope singletons (spec 10 §7.2): the hidden Lookup and the host's ScopeTable uniform
+    // scope singletons (spec 10 §7.2): the hidden lookups and the fabric table (spec 14 §7)
     for p in &job.params {
-        if let ParamKind::Scope { ty, lookup, table } = &p.kind {
-            writeln!(out, "    {ty} a_{} = {ty}(a_{lookup}, u_{table});", p.name).unwrap();
+        match &p.kind {
+            ParamKind::Scope { ty, lookup, slots: None } => writeln!(out, "    {ty} a_{} = {ty}(a_{lookup}, ftab);", p.name).unwrap(),
+            ParamKind::Scope { ty, lookup, slots: Some(s) } => {
+                writeln!(out, "    {ty} a_{} = {ty}(a_{lookup}, a_{s}, ftab);", p.name).unwrap()
+            }
+            _ => {}
         }
     }
     writeln!(out, "    for (uint i = 0; i < count; ++i)\n    {{").unwrap();

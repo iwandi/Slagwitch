@@ -49,6 +49,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "se-app"
+version = "0.1.0"
+dependencies = [
+ "se-exec",
+ "se-fabric",
+ "se-game",
+ "se-host",
+ "se-input",
+ "se-nav",
+ "se-render",
+ "se-schema",
+ "se-slang",
+ "se-ui",
+]
+
+[[package]]
 name = "se-exec"
 version = "0.1.0"
 dependencies = [
@@ -100,9 +116,6 @@ dependencies = [
 [[package]]
 name = "se-input"
 version = "0.1.0"
-dependencies = [
- "se-schema",
-]
 
 [[package]]
 name = "se-nav"
@@ -119,8 +132,10 @@ dependencies = [
 name = "se-physics"
 version = "0.1.0"
 dependencies = [
+ "se-app",
  "se-exec",
  "se-fabric",
+ "se-game",
  "se-render",
  "se-schema",
  "se-slang",
@@ -133,12 +148,9 @@ dependencies = [
  "ash",
  "se-exec",
  "se-fabric",
- "se-game",
  "se-input",
- "se-nav",
  "se-schema",
  "se-slang",
- "se-ui",
 ]
 
 [[package]]

@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // the player and team tables (spec 14 §6, §7)
+    "players": (components: ["PlayerSlots", "TeamSlots", "SlotPolicy"], scope: Global),
+})

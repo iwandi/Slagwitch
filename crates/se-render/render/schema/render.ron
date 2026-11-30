@@ -1,0 +1,25 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Render components (spec 07 §6.1, spec 12 §4, spec 14 §4.1). A project may re-declare one with
+// the same fields to change its residency (D14.5), e.g. `Procedural` written by a GPU job.
+Schema(
+    components: {
+        "Renderable": (
+            fields: [
+                (name: "mesh", ty: U32),                                     // a Mesh asset id (u32::MAX: none)
+                (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]),
+            ],
+            gpu: Mirror,
+        ),
+        // a shape generated in the mesh shader (spec 12 §4): shape (0 box, 1 sphere, 2 torus,
+        // 3 frustum, 4 prism), segments, shape parameters
+        "Procedural": (fields: [ (name: "shape", ty: U32), (name: "segments", ty: U32, default: 16), (name: "params", ty: F32x4) ], gpu: Mirror),
+        // the camera the app renders from: jobs move it (`[With("Camera")]`)
+        "Camera": (fields: [
+            (name: "eye", ty: F32x3, default: [0.0, 10.0, 10.0]),
+            (name: "target", ty: F32x3),
+            (name: "up", ty: F32x3, default: [0.0, 1.0, 0.0]),
+            (name: "fov_y", ty: F32, default: 1.0471976),
+            (name: "near", ty: F32, default: 0.1),
+        ]),
+    },
+)

@@ -1,0 +1,11 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The UI module (spec 11 §6, spec 14 §3): UI components, the layout (a GPU job by default; option
+// `ui.cpu_layout` runs it as a CPU job), the text library.
+Module(
+    name: "ui",
+    requires: ["render", "gameplay"],
+    jobs: ["jobs/ui.slang"],
+    prelude: ["jobs/ui_lib.slang"],
+    options: { "cpu_layout": (jobs: ["jobs/ui_cpu.slang"], replaces: ["jobs/ui.slang"]) },
+    phases: [ (name: "ui", place: Before("lifetime")) ],
+)

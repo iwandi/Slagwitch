@@ -103,12 +103,13 @@ pub enum ParamKind {
         ty: String,
     },
     /// `Global<C>` / `Teams<C>` / `Players<C>` / `Pawns` (spec 10 §7.2): a scope's singletons,
-    /// built from the hidden `Lookup` parameter `lookup` and the hidden `ScopeTable` uniform
-    /// `table` the host writes.
+    /// built from the hidden `Lookup` parameter `lookup` and the fabric table (the global
+    /// singletons' handles, spec 14 §7). Teams, players and pawns also get the hidden lookup
+    /// `slots` of their table (`TeamSlots`, `PlayerSlots`: fabric data of the gameplay module).
     Scope {
         ty: String,
         lookup: String,
-        table: String,
+        slots: Option<String>,
     },
     /// `[Parent("C.ref")] Parent<P>` (spec 10 §8.3): built from the hidden field parameter
     /// `field` (the slot's InstanceRef) and the hidden `Lookup<P>` parameter `lookup`.
@@ -449,15 +450,39 @@ pub fn discover(search_paths: &[&str], files: &[&str]) -> Result<Vec<JobDecl>, S
                 .find_map(|g| generic_arg(&ty, g).map(|c| (*g, c)))
                 .or_else(|| (ty.name() == "Pawns").then(|| ("Pawns", "Player".to_string())))
             {
-                // scope singletons (spec 10 §7.2): a hidden Lookup and a hidden ScopeTable uniform
+                // scope singletons (spec 10 §7.2, spec 14 §7): hidden lookups; the singletons' handles
+                // come from the fabric table
                 if dir != Direction::In {
                     return Err(format!("job {func}: {kind} parameter {pname} must be an input"));
                 }
-                let (lookup, table) = (format!("__{pname}_l"), format!("__{pname}_t"));
-                params.push(Param { name: lookup.clone(), dir, kind: ParamKind::Lookup { comp: comp.clone() }, hidden: true });
-                params.push(Param { name: table.clone(), dir, kind: ParamKind::Uniform { ty: "ScopeTable".into() }, hidden: true });
+                // a job binds each Lookup once: scope parameters share them (and the job's own)
+                let lookup = match params.iter().find(|p| matches!(&p.kind, ParamKind::Lookup { comp: c } if *c == comp)) {
+                    Some(p) => p.name.clone(),
+                    None => {
+                        let l = format!("__{pname}_l");
+                        params.push(Param { name: l.clone(), dir, kind: ParamKind::Lookup { comp: comp.clone() }, hidden: true });
+                        l
+                    }
+                };
+                // the player or team table: one lookup per job, shared by its scope parameters
+                let table = match kind {
+                    "Players" | "Pawns" => Some("PlayerSlots"),
+                    "Teams" => Some("TeamSlots"),
+                    _ => None,
+                };
+                let slots = table.map(|t| {
+                    let shared = params.iter().find(|p| matches!(&p.kind, ParamKind::Lookup { comp } if comp == t));
+                    match shared {
+                        Some(p) => p.name.clone(),
+                        None => {
+                            let s = format!("__{pname}_s");
+                            params.push(Param { name: s.clone(), dir, kind: ParamKind::Lookup { comp: t.into() }, hidden: true });
+                            s
+                        }
+                    }
+                });
                 let ty = if kind == "Pawns" { kind.to_string() } else { format!("{kind}<{comp}>") };
-                ParamKind::Scope { ty, lookup, table }
+                ParamKind::Scope { ty, lookup, slots }
             } else if let Some(a) = pattrs.iter().find(|a| a.name == "Parent") {
                 // relation child -> parent (spec 10 §8.3): the slot's InstanceRef field and a Lookup
                 let path = a.args.first().cloned().unwrap_or_default();

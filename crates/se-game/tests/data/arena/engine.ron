@@ -1,2 +1,2 @@
 #![enable(implicit_some, unwrap_newtypes)]
-Engine(modules: ["../../../gameplay"])
+Engine(modules: ["gameplay"])

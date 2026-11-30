@@ -22,6 +22,15 @@ Schema(
                 (name: "damping", ty: F32x2),              // linear, angular
             ],
         ),
+        // the physics world singleton (pattern `physics_world`, spec 14 S3): gravity, the largest
+        // bounding radius of a dynamic body (bounds the broadphase query box) and of a static body
+        // (continuous collision queries the static grid with it); jobs read it through
+        // `Global<PhysicsWorld>`, projects change it with startup values or `se_physics::configure`
+        "PhysicsWorld": (fields: [
+            (name: "gravity", ty: F32x3, default: [0.0, -10.0, 0.0]),
+            (name: "max_radius", ty: F32, default: 1.0),
+            (name: "max_static_radius", ty: F32, default: 100.0),
+        ]),
         "Collider": (
             fields: [
                 (name: "shape", ty: U32),                  // 0 sphere, 1 box
@@ -30,6 +39,7 @@ Schema(
                 (name: "friction", ty: F32, default: 0.6),
                 (name: "restitution", ty: F32),
                 (name: "group", ty: U32),                  // bodies of one non-zero group never collide (ragdolls)
+                (name: "density", ty: F32, default: 1000.0),  // kg/m³: body_setup derives Mass from it (S3)
             ],
         ),
         // Per body: the bodies it is joined to (LookupN list, written by the host with the joint).

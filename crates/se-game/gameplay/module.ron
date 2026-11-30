@@ -1,0 +1,16 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The gameplay module (spec 10, spec 14 §3): players and the player table, scopes, lifetimes,
+// relations; with input actions (input/*.ron, option `input` switched on by the loader) the
+// devices become players and PlayerInput in Slang jobs.
+Module(
+    name: "gameplay",
+    requires: ["core", "input"],
+    jobs: ["jobs/gameplay.slang", "jobs/players.slang", "jobs/relations.slang"],
+    prelude: ["jobs/gameplay_lib.slang"],
+    options: { "input": (jobs: ["jobs/input.slang"]), "pools": (jobs: ["jobs/pools.slang"]) },
+    phases: [
+        (name: "player_scan", place: First),
+        (name: "players", place: After("player_scan")),
+        (name: "lifetime", place: Last),
+    ],
+)

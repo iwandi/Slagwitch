@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The core module (spec 14 §3): Transform, and the engine singleton the app writes every frame
+// (the window's view and engine statistics), read by jobs through `Global<Viewport>` and
+// `Global<EngineStats>`.
+Module(name: "core", prelude: ["core_lib.slang"])

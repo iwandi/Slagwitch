@@ -1,0 +1,59 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The player table (spec 14 §6, §7): fabric data, not a host table. `player_scan` and
+// `player_table` rebuild it every frame from the players themselves; `Players<C>` and `Pawns` read
+// it (a slot counts while its handle is alive). `player_slots` turns devices into players.
+Schema(
+    components: {
+        "PlayerSlots": (fields: [
+            (name: "p0", ty: InstanceRef), (name: "p1", ty: InstanceRef), (name: "p2", ty: InstanceRef), (name: "p3", ty: InstanceRef),
+            (name: "p4", ty: InstanceRef), (name: "p5", ty: InstanceRef), (name: "p6", ty: InstanceRef), (name: "p7", ty: InstanceRef),
+            (name: "mask", ty: U32),
+        ]),
+        // the team singletons (§7.1), written once at install: `Teams<C>` reads them
+        "TeamSlots": (fields: [
+            (name: "t0", ty: InstanceRef), (name: "t1", ty: InstanceRef), (name: "t2", ty: InstanceRef), (name: "t3", ty: InstanceRef),
+            (name: "t4", ty: InstanceRef), (name: "t5", ty: InstanceRef), (name: "t6", ty: InstanceRef), (name: "t7", ty: InstanceRef),
+            (name: "n", ty: U32),
+        ]),
+        // frames without device input (single-player attract mode)
+        "SlotPolicy": (fields: [ (name: "idle", ty: U32) ]),
+    },
+    commands: {
+        // a pooled instance despawned (spec 14 P4): posted by the runtime at the sync point,
+        // handled by the pool_release job (the Inactive tag, the pattern's inactive values)
+        "Released": (fields: [ (name: "target", ty: InstanceRef), (name: "pattern", ty: U32) ], key: "target"),
+        // a relation child whose parent despawned (spec 14 P3): posted by the runtime at the sync
+        // point, handled by the relation_policy job (cascade or detach)
+        "Orphaned": (fields: [ (name: "target", ty: InstanceRef), (name: "relation", ty: U32) ], key: "target"),
+        // a player's slot, for the table
+        "SlotOf": (fields: [ (name: "table", ty: InstanceRef), (name: "slot", ty: U32), (name: "player", ty: InstanceRef) ], key: "table"),
+    },
+    assets: {
+        // field values of templates (blob t: template t) and of pooled patterns' inactive state
+        // (blob p: pattern p): the field (comp << 16 | field), its word count, up to 16 words
+        "TemplateValue": (fields: [
+            (name: "field", ty: U32), (name: "count", ty: U32),
+            (name: "v0", ty: U32x4), (name: "v1", ty: U32x4), (name: "v2", ty: U32x4), (name: "v3", ty: U32x4),
+        ]),
+        "PoolValue": (fields: [
+            (name: "field", ty: U32), (name: "count", ty: U32),
+            (name: "v0", ty: U32x4), (name: "v1", ty: U32x4), (name: "v2", ty: U32x4), (name: "v3", ty: U32x4),
+        ]),
+        // per relation (REL_<name> order): the child's InstanceRef field (comp << 16 | field) and
+        // whether a parent's despawn takes the child along (1) or detaches it (0)
+        "RelationPolicy": (fields: [ (name: "child_field", ty: U32), (name: "cascade", ty: U32) ]),
+        // input/*.ron compiled (se_game::input): one record per binding (`Any` lists flattened);
+        // kind 1 key, 2 keys1d, 3 keys2d, 4 mouse, 5 cursor, 6 cursor from the pawn, 7 stick,
+        // 8 trigger, 9 pad buttons; codes: key codes, mouse button, side (0 left, 1 right) or pad bits
+        "InputBinding": (fields: [
+            (name: "scheme", ty: U32), (name: "action", ty: U32), (name: "kind", ty: U32),
+            (name: "code", ty: U32x4), (name: "param", ty: F32),
+        ]),
+        // input/*.ron `players` and the binding count; the join and leave keys and pad buttons
+        "InputRules": (fields: [
+            (name: "bindings", ty: U32), (name: "max", ty: U32), (name: "ai_min", ty: U32), (name: "attract_after", ty: U32),
+            (name: "kbm_scheme", ty: U32), (name: "pad_scheme", ty: U32), (name: "join_key", ty: U32), (name: "leave_key", ty: U32),
+            (name: "join_pad", ty: U32), (name: "leave_pad", ty: U32),
+        ]),
+    },
+)

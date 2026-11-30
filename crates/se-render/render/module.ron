@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The render module (spec 07, spec 14 §3): what draws (Renderable, Procedural), the camera
+// singleton the app renders from, mesh and material assets.
+Module(name: "render", requires: ["core"])

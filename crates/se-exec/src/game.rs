@@ -22,6 +22,48 @@ impl Template {
     pub fn components(&self) -> impl Iterator<Item = u32> + '_ {
         self.writes.iter().map(|w| w.0.comp)
     }
+    /// The template as `TemplateValue` / `PoolValue` rows (spec 14 P4): per field
+    /// `comp << 16 | field`, its word count, 16 words of value; one empty row for no values.
+    pub fn rows(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VALUE_ROW * self.writes.len().max(1));
+        for &(fr, off) in &self.writes {
+            let n = (fr.size as usize).div_ceil(4).min(16);
+            out.extend(((fr.comp << 16) | fr.index as u32).to_ne_bytes());
+            out.extend((n as u32).to_ne_bytes());
+            let mut v = [0u8; 64];
+            let b = &self.bytes[off as usize..off as usize + (fr.size as usize).min(64)];
+            v[..b.len()].copy_from_slice(b);
+            out.extend(v);
+        }
+        if out.is_empty() {
+            out.resize(VALUE_ROW, 0);
+        }
+        out
+    }
+}
+
+/// Bytes per `TemplateValue` / `PoolValue` row.
+pub const VALUE_ROW: usize = 72;
+
+/// Writes the `TemplateValue` rows of blob `t` of asset type `c` into instance `id` (spec 14
+/// P4: templates are fabric data). False if the blob is missing.
+pub fn apply_rows(f: &mut Fabric, c: u32, t: u32, id: u32) -> bool {
+    let Some(n) = f.asset(c, t).map(|b| b.len() / VALUE_ROW) else { return false };
+    for k in 0..n {
+        let mut row = [0u8; VALUE_ROW];
+        if let Some(b) = f.asset(c, t) {
+            row.copy_from_slice(&b[k * VALUE_ROW..(k + 1) * VALUE_ROW]);
+        }
+        let field = u32::from_ne_bytes(row[0..4].try_into().unwrap());
+        let words = u32::from_ne_bytes(row[4..8].try_into().unwrap()) as usize;
+        if words == 0 {
+            continue;
+        }
+        if let Some(fr) = field_ref(f, field) {
+            write_bytes(f, id, fr, &row[8..8 + (fr.size as usize).min(words * 4)]);
+        }
+    }
+    true
 }
 
 /// A pooled pattern (spec 10 §6.2): grows by `grow` instances when empty, never beyond `max`;
@@ -47,6 +89,9 @@ pub struct Relation {
 #[derive(Clone, Debug, Default)]
 pub struct GameTables {
     pub templates: Vec<Template>,
+    /// The `TemplateValue` asset type holding the templates as blobs (spec 14 P4), if uploaded:
+    /// the runtime applies job spawns' templates from the fabric.
+    pub template_values: Option<u32>,
     /// By pattern id.
     pub pools: Vec<Option<PoolSpec>>,
     pub relations: Vec<Relation>,

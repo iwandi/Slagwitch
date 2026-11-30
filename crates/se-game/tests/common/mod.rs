@@ -21,8 +21,9 @@ pub fn setup(test: &str, dir: &Path, threads: usize) -> (Runtime, Game) {
     let (c, mut game) = Game::load(dir).unwrap_or_else(|e| panic!("{e}"));
     let mut f = Fabric::create(c.arena, &c.schema).unwrap();
     game.prepare_fabric(&mut f).unwrap_or_else(|e| panic!("{e}"));
-    let mut files = vec![dir.join("jobs/arena.slang")];
-    files.extend(se_game::module_jobs());
+    // the module jobs the project needs (players, relations, and the pool release job with its
+    // pools: spec 14 P3, P4), then the project's jobs
+    let files = se_schema::load_project(dir).unwrap().job_files(&[]);
     let opts = BuildOptions { out_dir: out_dir(test), job_files: files, cpu_features: host_cpu_features() };
     let mut m = build_jobs_with(&f.schema(), &opts, game.prelude()).unwrap_or_else(|e| panic!("build_jobs:\n{e}"));
     game.prepare_jobs(&f, &mut m);

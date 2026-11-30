@@ -1,0 +1,13 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The active map's cells (spec 14 K3): a floor tile per walkable cell, walls, towers on their
+// sites (G gun, F freeze) over a floor tile.
+Startup(spawn: [
+    (template: "floor", map: (chars: "."), init: { "Transform.pos": MapCell(offset: (0.0, -0.05, 0.0)) }),
+    (template: "open_floor", map: (chars: ","), init: { "Transform.pos": MapCell(offset: (0.0, -0.05, 0.0)) }),
+    (template: "spawn_floor", map: (chars: "S"), init: { "Transform.pos": MapCell(offset: (0.0, -0.05, 0.0)) }),
+    (template: "exit_floor", map: (chars: "E"), init: { "Transform.pos": MapCell(offset: (0.0, -0.05, 0.0)) }),
+    (template: "site_floor", map: (chars: "GF"), init: { "Transform.pos": MapCell(offset: (0.0, -0.05, 0.0)) }),
+    (template: "wall", map: (chars: "#"), init: { "Transform.pos": MapCell(offset: (0.0, 0.5, 0.0)) }),
+    (template: "gun_tower", map: (chars: "G"), init: { "Transform.pos": MapCell(offset: (0.0, 0.45, 0.0)) }),
+    (template: "freeze_tower", map: (chars: "F"), init: { "Transform.pos": MapCell(offset: (0.0, 0.4, 0.0)) }),
+])

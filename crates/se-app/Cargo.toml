@@ -1,0 +1,19 @@
+[package]
+name = "se-app"
+description = "Slang-Eng app shell (spec 14 §4): runs a project (config, Slang jobs, assets) with its modules, the window, input and the renderer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }
+se-schema = { path = "../se-schema" }
+se-slang = { path = "../se-slang" }
+se-exec = { path = "../se-exec" }
+se-host = { path = "../se-host" }
+se-input = { path = "../se-input" }
+se-render = { path = "../se-render" }
+se-game = { path = "../se-game" }
+se-ui = { path = "../se-ui" }
+se-nav = { path = "../se-nav" }

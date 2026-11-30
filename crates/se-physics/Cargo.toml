@@ -14,3 +14,5 @@ se-exec = { path = "../se-exec" }
 se-schema = { path = "../se-schema" }
 se-slang = { path = "../se-slang" }
 se-render = { path = "../se-render" }
+se-app = { path = "../se-app" }
+se-game = { path = "../se-game" }

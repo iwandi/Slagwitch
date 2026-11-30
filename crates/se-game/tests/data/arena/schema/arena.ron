@@ -2,7 +2,6 @@
 // se-game integration world (spec 10 G1-G5): tuning, templates, startup, scopes, relations, pools.
 Schema(
     components: {
-        "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
         "Velocity": (fields: [ (name: "linear", ty: F32x3) ]),
         "Speed": (fields: [ (name: "v", ty: F32) ]),
         "Health": (fields: [ (name: "hp", ty: F32) ]),

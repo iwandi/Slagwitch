@@ -26,17 +26,19 @@ void ui([Field("Ticks.ui")] inout float u, [Field("Ticks.ui_saw_world")] out flo
     seen = frame.clock_dt[CLOCK_WORLD];
 }
 
-// TQ1: a job sets clocks (bullet time, pause) for the next frame; requests for the real clock or an
-// unknown clock are ignored
+// TQ1, spec 14 P1: a job sets clocks (bullet time, pause) for the next frame through the engine's
+// ClockControl; the real clock and unknown clocks are ignored
 [Job("director")]
 [Phase("ui")]
-void director([Component("Director")] inout Director d, [PerSlot(4)] [RecordWords(1)] WorldCommands world)
+void director([Component("Director")] inout Director d, Global<ClockControl> clocks, [PerSlot(5)] WorldCommands world)
 {
     if (d.armed == 0u)
         return;
     d.armed = 0u;
-    world.set_clock_scale(CLOCK_WORLD, d.scale);
-    world.pause_clock(CLOCK_GAME, d.pause_game != 0u);
-    world.set_clock_scale(CLOCK_REAL, 2.0);
-    world.set_clock_scale(15u, 1.0);
+    ClockControl c = clocks.value();
+    clock_set_scale(c, CLOCK_WORLD, d.scale);
+    clock_pause(c, CLOCK_GAME, d.pause_game != 0u);
+    clock_set_scale(c, CLOCK_REAL, 2.0);
+    clock_set_scale(c, 15u, 1.0);
+    clock_commit(world, clocks.handle(), c);
 }

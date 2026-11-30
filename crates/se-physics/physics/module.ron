@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The physics module (spec 08, spec 14 §3): bodies, joints, contacts and the solver jobs, on the
+// world clock (bullet time slows physics).
+Module(
+    name: "physics",
+    requires: ["core"],
+    jobs: ["jobs/setup.slang", "jobs/physics.slang"],
+    phases: [
+        (name: "body_setup", place: First),
+        (name: "broad", place: After("body_setup"), clock: "world"),
+        (name: "pairs", place: After("broad"), clock: "world"),
+        (name: "narrow", place: After("pairs"), clock: "world"),
+        (name: "substep", place: After("narrow"), repeat: 4, clock: "world"),
+        (name: "finish", place: After("substep"), clock: "world"),
+        (name: "islands", place: After("finish"), repeat: 8, clock: "world"),
+        (name: "sleep", place: After("islands"), clock: "world"),
+    ],
+)

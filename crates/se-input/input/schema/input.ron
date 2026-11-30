@@ -1,0 +1,19 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Raw device state (se_input::DeviceState): key bits by virtual-key code (now, last frame), mouse
+// buttons (bit 0 left, 1 right, 2 middle), the cursor in NDC (x right, y up), the wheel, keyboard or
+// mouse used this frame; per gamepad k (bit or lane k): connected, XInput buttons, sticks (y up)
+// and triggers.
+Schema(
+    components: {
+        "InputDevices": (fields: [
+            (name: "keys", ty: Array(U32, 8)), (name: "keys_prev", ty: Array(U32, 8)),
+            (name: "mouse", ty: U32), (name: "mouse_prev", ty: U32),
+            (name: "cursor", ty: F32x2), (name: "wheel", ty: F32), (name: "kbm_active", ty: U32),
+            (name: "connected", ty: U32), (name: "connected_prev", ty: U32),
+            (name: "buttons", ty: U32x4), (name: "buttons_prev", ty: U32x4),
+            (name: "left_x", ty: F32x4), (name: "left_y", ty: F32x4),
+            (name: "right_x", ty: F32x4), (name: "right_y", ty: F32x4),
+            (name: "lt", ty: F32x4), (name: "rt", ty: F32x4),
+        ]),
+    },
+)

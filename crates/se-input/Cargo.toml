@@ -7,4 +7,3 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-se-schema = { path = "../se-schema" }

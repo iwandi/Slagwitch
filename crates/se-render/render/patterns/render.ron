@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Patterns({
+    // the camera singleton (spec 14 §4.1)
+    "camera": (components: ["Camera"], scope: Global),
+})

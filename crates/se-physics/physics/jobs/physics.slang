@@ -83,8 +83,9 @@ void find_pairs([Field("Transform.pos")] float3 pos, [Field("Transform.rot")] fl
                 [Field("Collider.extent")] float3 extent, [Field("Collider.radius")] float r, [Field("Collider.group")] uint group,
                 [InstanceId] uint id, [Handle] uint64_t me,
                 Region_physics near, Lookup<Body> bodies, Lookup<Rest> rest, Lookup<Mass> masses, [PerSlot(64)] CommandBuffer<Pair> pairs,
-                float max_radius)
+                Global<PhysicsWorld> world)
 {
+    float max_radius = world.value().max_radius;
     bool dynamic = bodies.has(me);
     // a pair needs a body that responds: statics and kinematic bodies never touch each other
     Mass mm;
@@ -453,8 +454,9 @@ void narrow([Field("ContactPair.a")] uint64_t a, [Field("ContactPair.b")] uint64
 [Job("integrate_velocities")]
 [Phase("substep")]
 [Without("Sleeping")]
-void integrate_velocities([Field("Body.state")] inout float4x4 b, [Component("Mass")] Mass ms, Frame frame, float3 gravity)
+void integrate_velocities([Field("Body.state")] inout float4x4 b, [Component("Mass")] Mass ms, Frame frame, Global<PhysicsWorld> world)
 {
+    float3 gravity = world.value().gravity;
     if (ms.inv_mass == 0.0)
         return;
     float h = substep(frame);
@@ -778,8 +780,9 @@ void restitution([Field("ContactPair.a")] uint64_t a, [Field("Manifold.k0")] flo
 [After("restitution")]
 void finalize([Field("Body.state")] inout float4x4 b, [Field("Transform.pos")] inout float3 pos, [Field("Transform.rot")] inout float4 rot,
               [Component("Mass")] inout Mass ms, [Field("Collider.shape")] uint shape, [Field("Collider.extent")] float3 e, Region_static statics,
-              [Field("Collider.radius")] float radius, Lookup<Hull> hull_refs, Asset<HullPoint> hull_points, [Handle] uint64_t me, float max_static_radius)
+              [Field("Collider.radius")] float radius, Lookup<Hull> hull_refs, Asset<HullPoint> hull_points, [Handle] uint64_t me, Global<PhysicsWorld> world)
 {
+    float max_static_radius = world.value().max_static_radius;
     Hulls hulls = Hulls(hull_refs, hull_points);
     // continuous collision (P3d-P3e, box3d: non-bullet bodies against statics): a body that moved
     // more than half its core (inscribed radius) this step sweeps its whole shape against the

@@ -1,0 +1,21 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Geometry Wars on the app shell (spec 14 §4): the render module (meshes, the camera), the
+// gameplay module (spec 10) and the UI module (spec 11). Up to four local players join with Enter
+// (keyboard and mouse) or Start / A (gamepads); while nobody plays, the AI keeps the attract mode
+// going with the same jobs.
+//   keys: WASD / arrows move, mouse aims, left button or Space fires, Backspace leaves;
+//   pads: left stick moves, right stick aims, right trigger fires, Back leaves
+// Variants: `--set hud.bars=0` (no health bars), `--opt ui.cpu_layout` (the UI layout as a CPU
+// job), `--noscreens` (no HUD); dense waves: `--set waves.rate_start=25 --set waves.rate_growth=1
+// --set waves.rate_max=60 --set waves.swarm_after=5 --set waves.swarm_rate=90 --set ship.invulnerable=1`.
+Engine(
+    modules: ["render", "gameplay", "ui"],
+    app: (
+        title: "Geometry Wars (Slang-Eng demo)",
+        size: (1600, 900),
+        fixed_hz: 60.0,
+        screens: ["hud"],
+        offscreen_frames: 1800,
+        lod_px: 0.0,
+    ),
+)

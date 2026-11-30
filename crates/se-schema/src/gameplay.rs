@@ -97,6 +97,34 @@ pub struct TemplateCfg {
     /// Seconds until `Lifetime` despawns the instance (the pattern needs `Lifetime`).
     #[serde(default)]
     pub lifetime: Option<f64>,
+    /// Prefab parts (spec 14 K4): instances spawned with this one by the host and by startup
+    /// spawns (`Game::spawn_prefab`), by name. Jobs spawn the root template only.
+    #[serde(default)]
+    pub parts: BTreeMap<String, PartCfg>,
+    /// Prefab links of the root, as in `PartCfg`.
+    #[serde(default)]
+    pub refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub lists: BTreeMap<String, Vec<String>>,
+}
+
+/// One part of a prefab: its template and values; `offset` is added to the root's
+/// `Transform.pos`; `refs` set InstanceRef fields to other parts (`"root"`: the root); `lists`
+/// push other parts into LookupN list fields; `relation` attaches the part to the root.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct PartCfg {
+    pub template: String,
+    #[serde(default)]
+    pub offset: Option<Value>,
+    #[serde(default)]
+    pub values: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub lists: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub relation: Option<String>,
 }
 
 // ---- startup/*.ron (§5.2, 05 §8) ----------------------------------------------------------------
@@ -122,6 +150,18 @@ pub struct StartupSpawn {
     pub init: BTreeMap<String, InitGen>,
     #[serde(default)]
     pub seed: u32,
+    /// One instance per map cell whose character is in `chars` (spec 14 §9 K3); `name` defaults
+    /// to the active map. `MapCell` init values are those cells' centers.
+    #[serde(default)]
+    pub map: Option<MapSpawn>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct MapSpawn {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub chars: String,
 }
 
 /// Vectors are written as tuples, `(1.0, 2.0, 3.0)`.
@@ -141,6 +181,11 @@ pub enum InitGen {
         origin: Value,
         spacing: Value,
         dims: Value,
+    },
+    /// The center of the instance's map cell (a `map` spawn) plus `offset`.
+    MapCell {
+        #[serde(default)]
+        offset: Option<Value>,
     },
 }
 
@@ -165,6 +210,9 @@ pub struct Input {
     pub actions: BTreeMap<String, ActionKind>,
     #[serde(default)]
     pub schemes: BTreeMap<String, BTreeMap<String, Binding>>,
+    /// How local devices become players (join-in, AI fill); none: players join from the host.
+    #[serde(default)]
+    pub players: Option<crate::config::PlayersCfg>,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +330,8 @@ pub struct Gameplay {
     pub pools: Vec<(String, PoolCfg)>,
     pub scopes: Vec<(String, ScopeCfg, Option<String>)>,
     pub reserves: Vec<(String, u32)>,
+    /// Navigation maps (spec 13 §2), for `map` startup spawns and map tuning exports.
+    pub maps: Vec<(String, crate::nav::MapCfg)>,
     /// Slang appended to `schema.slang` (`se_slang::build_jobs_with`).
     pub prelude: String,
 }
@@ -412,6 +462,8 @@ impl Project {
                     })
                     .collect();
                 fields.push(field("frame", FieldType::U32));
+                // buttons held last frame (bit per action), for the pressed and released edges
+                fields.push(field("held", FieldType::U32));
                 let def = ComponentCfg { fields, aliases: Vec::new(), split: Split::Component, gpu: Gpu::None };
                 self.components.push(Def { name: "PlayerInput".into(), def, file: file.clone() });
             }
@@ -448,6 +500,7 @@ impl Project {
             }
         }
         g.startup = self.startup.iter().flat_map(|s| s.1.spawn.clone()).collect();
+        g.maps = self.maps.iter().map(|m| (m.name.clone(), m.def.clone())).collect();
         g.input = self.input.as_ref().map(|i| i.0.clone());
         g.relations = self.relations.iter().map(|r| (r.name.clone(), r.def.clone())).collect();
         g.relations.sort_by(|a, b| a.0.cmp(&b.0));
@@ -471,13 +524,110 @@ impl Project {
             }
         }
         g.prelude = self.prelude(&g);
+        // the modules' prelude libraries (spec 14 §5): Slang files, part of the schema module
+        for f in self.prelude_files() {
+            match std::fs::read_to_string(&f) {
+                Ok(text) => {
+                    g.prelude.push_str(&format!(
+                        "
+// ---- {} ----
+",
+                        f.display()
+                    ));
+                    g.prelude.push_str(&text);
+                }
+                Err(e) => errs.push(Diagnostic::new(Some(&f), format!("cannot read: {e}"))),
+            }
+        }
         if errs.is_empty() { Ok(g) } else { Err(errs) }
+    }
+
+    /// A field value as a Slang literal of the field's type; None for references and text.
+    fn slang_literal(&self, path: &str, v: &Value) -> Option<String> {
+        let (c, f) = path.split_once('.')?;
+        let ty = &self.components.iter().find(|d| d.name == c)?.def.fields.iter().find(|x| x.name == f)?.ty;
+        let fl = |x: f64| {
+            let s = format!("{x:?}");
+            if s.contains('.') || s.contains('e') { s } else { format!("{s}.0") }
+        };
+        let nums = match v {
+            Value::Text(_) => return None,
+            v => v.nums(),
+        };
+        let vec = |kind: &str, n: usize| {
+            (nums.len() == n).then(|| format!("{kind}{n}({})", nums.iter().map(|&x| fl(x)).collect::<Vec<_>>().join(", ")))
+        };
+        match ty {
+            FieldType::F32 if nums.len() == 1 => Some(fl(nums[0])),
+            FieldType::F32x2 => vec("float", 2),
+            FieldType::F32x3 => vec("float", 3),
+            FieldType::F32x4 => vec("float", 4),
+            FieldType::U32 | FieldType::Bool32 if nums.len() == 1 => Some(format!("{}u", nums[0] as u32)),
+            FieldType::I32 if nums.len() == 1 => Some(format!("{}", nums[0] as i32)),
+            _ => None,
+        }
+    }
+
+    /// `uint64_t spawn_prefab_<name>(WorldCommands w, float3 pos)`: spawns prefab `name` from a
+    /// job at `pos` (parts at their offsets), sets the parts' values and links them; handles of
+    /// this frame's spawns resolve at the sync point. None if a value is not a literal.
+    fn prefab_function(&self, g: &Gameplay, name: &str, t: &TemplateCfg) -> Option<String> {
+        if !ident(name) {
+            return None;
+        }
+        let tk = |n: &str| g.template(n).map(|k| format!("{k}u"));
+        let mut s = format!(
+            "public uint64_t spawn_prefab_{name}(WorldCommands w, float3 pos)\n{{\n    uint64_t root = w.spawn_template({});\n    w.set(root, FIELD_Transform_pos, pos);\n",
+            tk(name)?
+        );
+        let parts: Vec<(&String, &PartCfg)> = t.parts.iter().collect();
+        let var =
+            |n: &str| if n == "root" { Some("root".to_string()) } else { parts.iter().position(|p| p.0 == n).map(|k| format!("p{k}")) };
+        for (k, (_, pc)) in parts.iter().enumerate() {
+            writeln!(s, "    uint64_t p{k} = w.spawn_template({});", tk(&pc.template)?).unwrap();
+            if let Some(off) = &pc.offset {
+                let o = off.nums();
+                writeln!(
+                    s,
+                    "    w.set(p{k}, FIELD_Transform_pos, pos + float3({:?}, {:?}, {:?}));",
+                    o.first().copied().unwrap_or(0.0) as f32,
+                    o.get(1).copied().unwrap_or(0.0) as f32,
+                    o.get(2).copied().unwrap_or(0.0) as f32
+                )
+                .unwrap();
+            }
+            for (path, v) in &pc.values {
+                writeln!(s, "    w.set(p{k}, FIELD_{}, {});", path.replace('.', "_"), self.slang_literal(path, v)?).unwrap();
+            }
+        }
+        let links = std::iter::once(("root".to_string(), &t.refs, &t.lists, None))
+            .chain(parts.iter().enumerate().map(|(k, (_, pc))| (format!("p{k}"), &pc.refs, &pc.lists, pc.relation.as_deref())));
+        for (me, refs, lists, relation) in links {
+            for (path, target) in refs {
+                writeln!(s, "    w.set({me}, FIELD_{}, {});", path.replace('.', "_"), var(target)?).unwrap();
+            }
+            for (path, targets) in lists {
+                let (c, f) = path.split_once('.')?;
+                for target in targets {
+                    writeln!(
+                        s,
+                        "    {{\n        {c} e = {c}.zero();\n        e.{f} = {};\n        w.push_value({me}, e);\n    }}",
+                        var(target)?
+                    )
+                    .unwrap();
+                }
+            }
+            if let Some(r) = relation {
+                writeln!(s, "    w.attach({me}, root, {}u);", g.relation(r)?).unwrap();
+            }
+        }
+        s.push_str("    return root;\n}\n");
+        Some(s)
     }
 
     fn prelude(&self, g: &Gameplay) -> String {
         let mut out = String::from("\n// ---- GENERATED gameplay names (spec 10) ----\n");
         for t in &g.tuning {
-            let ty = t.asset_type();
             if t.table {
                 for (k, (row, _)) in t.rows.iter().enumerate() {
                     if ident(row) {
@@ -486,13 +636,18 @@ impl Project {
                 }
                 writeln!(out, "public static const uint TUNING_{}_ROWS = {}u;", t.name, t.rows.len()).unwrap();
             }
-            // the values of a group, a row of a table (asset blob 0 of the group's type)
-            writeln!(out, "public {ty} tuning(Asset<{ty}> a) {{ return a.get(0u, 0u); }}").unwrap();
-            writeln!(out, "public {ty} row(Asset<{ty}> a, uint k) {{ return a.get(0u, k); }}").unwrap();
         }
         for (k, (name, _)) in g.templates.iter().enumerate() {
             if ident(name) {
                 writeln!(out, "public static const uint TEMPLATE_{name} = {k}u;").unwrap();
+            }
+        }
+        // prefabs for jobs (spec 14 K4): spawn the root and its parts, place them, link them
+        for (name, t) in &g.templates {
+            if !t.parts.is_empty()
+                && let Some(code) = self.prefab_function(g, name, t)
+            {
+                out.push_str(&code);
             }
         }
         for (k, (name, _)) in g.relations.iter().enumerate() {
@@ -500,16 +655,38 @@ impl Project {
                 writeln!(out, "public static const uint REL_{name} = {k}u;").unwrap();
             }
         }
-        // pawns of the player slots (§7.2) and possess (§7.1), when the gameplay module is in
-        let has_pawn = self.components.iter().any(|c| c.name == "Player" && c.def.fields.iter().any(|f| f.name == "pawn"));
-        if has_pawn {
-            out.push_str(
-                "public struct Pawns\n{\n    Lookup<Player> l;\n    ScopeTable t;\n    public __init(Lookup<Player> lookup, ScopeTable table) { l = lookup; t = table; }\n    public uint count() { return countbits(t.mask); }\n    public uint64_t handle(uint s)\n    {\n        Player p;\n        if (s < 8u && ((t.mask >> s) & 1u) != 0u && l.get(t.h[s], p))\n            return p.pawn;\n        return INSTANCE_NULL;\n    }\n};\n",
-            );
-            if let Some(k) = g.relation("pawn") {
-                writeln!(out, "public void possess(WorldCommands w, uint64_t player, uint64_t pawn) {{ w.attach(pawn, player, {k}u); }}")
-                    .unwrap();
+        // the Player-scope pattern: what player_slots spawns (spec 14 §6)
+        let player = self.patterns.iter().find(|p| matches!(p.def.scope, Some(ScopeCfg::Player { .. })));
+        if let Some(p) = player {
+            let max = match p.def.scope {
+                Some(ScopeCfg::Player { max }) => max,
+                _ => 0,
+            };
+            writeln!(out, "public static const uint PLAYER_MAX = {max}u;").unwrap();
+            match p.def.template.as_ref().and_then(|t| g.template(t)) {
+                Some(k) => writeln!(out, "public uint64_t spawn_player(WorldCommands w) {{ return w.spawn_template({k}u); }}").unwrap(),
+                None => writeln!(out, "public uint64_t spawn_player(WorldCommands w) {{ return w.spawn(PATTERN_{}); }}", p.name).unwrap(),
             }
+        }
+        // input actions (spec 14 §6): kinds and the writer of PlayerInput the input_map job uses
+        if let Some(input) = &g.input {
+            writeln!(out, "public static const uint INPUT_ACTIONS = {}u;", input.actions.len()).unwrap();
+            let mut kinds = String::new();
+            let mut write = String::new();
+            for (k, (name, kind)) in input.actions.iter().enumerate() {
+                if ident(name) {
+                    writeln!(out, "public static const uint ACTION_{name} = {k}u;").unwrap();
+                }
+                let (code, set) = match kind {
+                    ActionKind::Button => (0, format!("p.{name} = bits;")),
+                    ActionKind::Axis1 => (1, format!("p.{name} = axis.x;")),
+                    ActionKind::Axis2 => (2, format!("p.{name} = axis;")),
+                };
+                writeln!(kinds, "    case {k}u: return {code}u;").unwrap();
+                writeln!(write, "    case {k}u: {set} break;").unwrap();
+            }
+            writeln!(out, "// 0 button, 1 axis, 2 two axes\npublic uint input_kind(uint k)\n{{\n    switch (k)\n    {{\n{kinds}    default: return 0u;\n    }}\n}}").unwrap();
+            writeln!(out, "public void input_write(inout PlayerInput p, uint k, uint bits, float2 axis)\n{{\n    switch (k)\n    {{\n{write}    default: break;\n    }}\n}}").unwrap();
         }
         out
     }

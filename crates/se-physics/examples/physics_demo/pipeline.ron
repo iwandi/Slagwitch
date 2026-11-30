@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// the module phases (body setup, the solver on the world clock, the probes) are placed around the
+// camera by their module.ron
+Pipeline(phases: ["camera"], ambiguity: Error)

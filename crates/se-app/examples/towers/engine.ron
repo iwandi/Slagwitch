@@ -1,0 +1,18 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Tower defense navigation stress test (spec 13 §5) on the app shell (spec 14 §4): the render,
+// gameplay, UI and nav modules (specs 07, 10, 11, 13). The map (`--var map=level|maze`) gives the
+// navmesh, the tiles and towers (startup/map.ron) and the level's tuning (maps/level.ron).
+// Variants: `--set level.max_agents=6000` (live enemy cap), `--set level.interval=0.5` (replan
+// seconds), a fixed spawn rate: `--set waves.rate=200 --set waves.rate_growth=0 --set waves.rate_max=200`,
+// `--set hud.bars=0` (no health bars).
+Engine(
+    modules: ["render", "gameplay", "ui", "nav"],
+    app: (
+        title: "Towers: navigation stress test (Slang-Eng)",
+        size: (1600, 900),
+        fixed_hz: 60.0,
+        screens: ["hud"],
+        offscreen_frames: 3600,
+        vars: { "map": "level" },
+    ),
+)

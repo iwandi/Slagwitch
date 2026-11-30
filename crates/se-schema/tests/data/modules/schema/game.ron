@@ -1,0 +1,9 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(components: {
+    // refines the core module's Transform (D14.5): same fields, not mirrored
+    "Transform": (fields: [
+        (name: "pos", ty: F32x3),
+        (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
+        (name: "scale", ty: F32x3, default: [2.0, 2.0, 2.0]),
+    ]),
+})

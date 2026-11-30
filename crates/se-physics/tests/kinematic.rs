@@ -24,7 +24,7 @@ fn fabric() -> Fabric {
 fn module(test: &str) -> JobModule {
     let opts = BuildOptions {
         out_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("se-physics").join(test),
-        job_files: vec![se_physics::job_file(), data().join("jobs/platforms.slang")],
+        job_files: [se_physics::job_files(), vec![data().join("jobs/platforms.slang")]].concat(),
         cpu_features: host_cpu_features(),
     };
     build_jobs(&fabric().schema(), &opts).unwrap_or_else(|e| panic!("build_jobs:\n{e}"))
@@ -32,15 +32,17 @@ fn module(test: &str) -> JobModule {
 
 fn runtime(m: &JobModule, f: Fabric) -> Runtime {
     let p = se_schema::load_project(&data()).unwrap().pipeline;
-    let mut ex = Executor::load(m.clone()).unwrap();
-    se_physics::configure(&mut ex, [0.0, -10.0, 0.0], 2.5, 100.0).unwrap();
+    let ex = Executor::load(m.clone()).unwrap();
     let opts = SolveOptions {
         phases: p.phases,
         repeat: p.repeat.into_iter().collect(),
         phase_clocks: p.phase_clocks.into_iter().collect(),
         ..Default::default()
     };
-    Runtime::new(f, ex, &opts, RuntimeConfig { threads: 4, reserve: 0, pin: false }).unwrap_or_else(|e| panic!("{}", e.join("\n")))
+    let mut rt =
+        Runtime::new(f, ex, &opts, RuntimeConfig { threads: 4, reserve: 0, pin: false }).unwrap_or_else(|e| panic!("{}", e.join("\n")));
+    se_physics::configure(&mut rt, [0.0, -10.0, 0.0], 2.5, 100.0).unwrap();
+    rt
 }
 
 fn spawn(f: &mut Fabric, pattern: &str, d: BodyDef) -> u32 {

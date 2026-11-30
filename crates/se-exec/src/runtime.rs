@@ -119,13 +119,10 @@ pub struct FrameStats {
     pub list_ops: u32,
     /// Instances put into spatial domain indexes this frame (M6a).
     pub spatial: u32,
-    /// Wall time of the first 8 phases, sync points included (µs).
-    pub phase_us: [u32; 8],
+    /// Wall time of the first 16 phases, sync points included (µs).
+    pub phase_us: [u32; 16],
     /// Phases skipped because their clock did not advance (paused, scale 0) (spec 09 §3).
     pub phases_skipped: u32,
-    /// Clock changes requested by jobs this frame (applied at the next frame start), and those
-    /// ignored (the real clock, unknown clocks, invalid scales) (TQ1).
-    pub clock_requests: u32,
     /// Pooled instances added because a pool was empty, and spawns dropped at a pool's `max`
     /// (spec 10 §6.2).
     pub pool_grown: u32,
@@ -136,7 +133,10 @@ pub struct FrameStats {
     pub links: u32,
     /// Field sets applied (`WorldCommands.set`, spec 10 §5.1).
     pub sets: u32,
-    pub clock_ignored: u32,
+    /// Children of despawned parents handed to the relation policy job (spec 14 P3).
+    pub orphans: u32,
+    /// Pooled instances released through the pool release job (spec 14 P4).
+    pub released: u32,
 }
 
 /// Per-worker batch range, padded to a cache line.
@@ -166,6 +166,18 @@ pub struct Runtime {
     host_epoch: u64,
     /// WorldCommands gathered from the phase's jobs (applied with the host commands).
     world: Vec<WorldCommand>,
+    /// Relation policy (spec 14 P3): `Orphaned` records posted this sync point, and the command
+    /// type with its stride and the byte offsets of `target` and `relation` (None: no job handles
+    /// it, the runtime applies the relations' policy itself).
+    orphans: Vec<u8>,
+    orphan_cmd: Option<(u32, usize, usize, usize)>,
+    /// Pool releases (spec 14 P4): `Released` records posted this sync point, the command (stride,
+    /// target and pattern offsets), and the released ids, freed at the end of the sync point.
+    releases: Vec<u8>,
+    release_cmd: Option<(u32, usize, usize, usize)>,
+    releasing: Vec<u32>,
+    /// The cell jobs to run before this phase's index builds (spec 14 S4).
+    cell_jobs: Vec<JobId>,
     spawn_runs: Vec<std::ops::Range<u32>>,
     work: Vec<(JobId, u32)>,
     /// Jobs of the current level with their batch counts.
@@ -177,8 +189,8 @@ pub struct Runtime {
     ranges: Vec<Range>,
     frame_index: u32,
     clocks: crate::Clocks,
-    /// Clock changes recorded by jobs, applied at the start of the next frame in record order.
-    clock_ops: Vec<WorldCommand>,
+    /// The engine singleton's ClockControl (spec 14 P1): instance and fields `scale0..3`, `paused`.
+    clock_control: Option<(u32, [FieldRef; 5])>,
     /// Templates, pools, relations, protected singletons (spec 10), from `set_game`.
     game: GameTables,
     /// Free (inactive) instances and total instances per pooled pattern.
@@ -209,12 +221,18 @@ impl Runtime {
             spawn_runs: Vec::new(),
             work: Vec::new(),
             prepared: Vec::new(),
+            orphans: Vec::new(),
+            orphan_cmd: None,
+            releases: Vec::new(),
+            release_cmd: None,
+            releasing: Vec::new(),
+            cell_jobs: Vec::new(),
             spawned: Vec::new(),
             trace_levels: std::env::var_os("SE_TRACE_LEVELS").is_some(),
             ranges,
             frame_index: 0,
             clocks: crate::Clocks::new(&solve_opts.clocks).map_err(|e| vec![e])?,
-            clock_ops: Vec::new(),
+            clock_control: None,
             game: GameTables::default(),
             pool_free: Vec::new(),
             pool_total: Vec::new(),
@@ -230,8 +248,47 @@ impl Runtime {
         &self.clocks
     }
 
+    /// The clocks. With clock control bound (`bind_clock_control`), scales and pauses come from
+    /// the fabric at every frame start: change them there (`set_clock`).
     pub fn clocks_mut(&mut self) -> &mut crate::Clocks {
         &mut self.clocks
+    }
+
+    /// Clock scales and pauses become fabric data (spec 14 P1): the `ClockControl` of instance
+    /// `h` (the core module's engine singleton) is applied at the start of every frame, and jobs
+    /// reach it through `Global<ClockControl>`. False without the component.
+    pub fn bind_clock_control(&mut self, h: Handle) -> bool {
+        let f = &self.fabric;
+        let names = ["scale0", "scale1", "scale2", "scale3", "paused"];
+        let Some(fields) = names.iter().map(|n| f.field(&format!("ClockControl.{n}"))).collect::<Option<Vec<_>>>() else { return false };
+        if !f.is_alive(h) || !f.has(h.id(), fields[0].comp) {
+            return false;
+        }
+        self.exec.set_global(fields[0].comp, h);
+        self.clock_control = Some((h.id(), fields.try_into().unwrap()));
+        true
+    }
+
+    /// Sets clock `clock`'s scale and pause from the next frame on: in the fabric's ClockControl
+    /// when bound, otherwise directly. The real clock follows the host and is left alone.
+    pub fn set_clock(&mut self, clock: u8, scale: f32, paused: bool) {
+        if clock == crate::CLOCK_REAL || clock as usize >= self.clocks.count() {
+            return;
+        }
+        match self.clock_control {
+            Some((id, f)) => {
+                let (g, lane) = (clock as usize / 4, clock as usize % 4);
+                let mut v = self.fabric.read::<[f32; 4]>(id, f[g]).unwrap_or([1.0; 4]);
+                v[lane] = scale;
+                self.write(id, f[g], v);
+                let p = self.fabric.read::<u32>(id, f[4]).unwrap_or(0);
+                self.write(id, f[4], if paused { p | 1 << clock } else { p & !(1 << clock) });
+            }
+            None => {
+                self.clocks.set_scale(clock, scale);
+                self.clocks.set_paused(clock, paused);
+            }
+        }
     }
 
     /// Direct fabric access between frames (host-side setup, tests). Writes through it are not
@@ -423,6 +480,8 @@ impl Runtime {
         }
         self.exec = exec;
         self.plan = p.plan;
+        self.orphan_cmd = None;
+        self.release_cmd = None;
         self.warnings = p.warnings;
         self.exec.advance_tick();
         let end = self.fabric.id_page_end();
@@ -453,18 +512,117 @@ impl Runtime {
         self.exec.mark_changed(comp, ids, end);
     }
 
-    pub fn run_frame(&mut self, dt: f32) -> Result<FrameStats, FabricError> {
-        let mut st = FrameStats::default();
-        // clock changes jobs recorded last frame (TQ1), in record order: deterministic
-        for i in 0..self.clock_ops.len() {
-            let ok = |c: u32| c != crate::CLOCK_REAL as u32 && (c as usize) < self.clocks.count();
-            match self.clock_ops[i] {
-                WorldCommand::ClockScale(c, s) if ok(c) && s >= 0.0 && s.is_finite() => self.clocks.set_scale(c as u8, s),
-                WorldCommand::ClockPause(c, p) if ok(c) => self.clocks.set_paused(c as u8, p),
-                _ => st.clock_ignored += 1,
+    /// Structural commands gathered from jobs (`self.world`) join the host's.
+    fn take_world(&mut self) {
+        for i in 0..self.world.len() {
+            let c = self.world[i];
+            match c {
+                WorldCommand::Despawn(h) => self.commands.despawns.push(h),
+                WorldCommand::Remove(h, comp) => self.commands.removes.push((h, comp)),
+                WorldCommand::Add(h, comp, p) => self.commands.adds.push((h, comp, p)),
+                WorldCommand::Push(h, comp, p) => self.commands.lists.push((h, comp, ListOp::Push(p))),
+                WorldCommand::Clear(h, comp) => self.commands.lists.push((h, comp, ListOp::Clear)),
+                WorldCommand::RemoveAt(h, comp, k) => self.commands.lists.push((h, comp, ListOp::RemoveAt(k))),
+                WorldCommand::Spawn(p) => self.commands.job_spawns.push((p, NO_TEMPLATE)),
+                WorldCommand::SpawnTemplate(t) => {
+                    // an unknown template keeps its provisional number and spawns nothing
+                    let p = self.game.templates.get(t as usize).map_or(se_fabric::PATTERN_NONE, |x| x.pattern);
+                    self.commands.job_spawns.push((p, t));
+                }
+                WorldCommand::Set(h, field, p) => self.commands.sets.push((h, field, p)),
+                WorldCommand::Attach(child, parent, r) => self.commands.links.push((child, parent, r)),
             }
         }
-        self.clock_ops.clear();
+    }
+
+    /// Runs the sync-phase jobs on this sync point's `Orphaned` commands (spec 14 P3): the
+    /// relation policy records cascaded despawns and detaches, which join the queue.
+    fn run_relation_policy(&mut self, st: &mut FrameStats) {
+        if let Some((c, stride, ..)) = self.orphan_cmd {
+            st.orphans += (self.orphans.len() / stride) as u32;
+            self.exec.post_commands(c, &self.orphans, &self.fabric);
+            self.orphans.clear();
+        }
+        if let Some((c, stride, ..)) = self.release_cmd {
+            st.released += (self.releases.len() / stride) as u32;
+            self.exec.post_commands(c, &self.releases, &self.fabric);
+            self.releases.clear();
+        }
+        self.exec.advance_tick();
+        self.work.clear();
+        for k in 0..self.plan.sync.len() {
+            let j = self.plan.sync[k];
+            let n = self.exec.prepare(j, &self.fabric);
+            self.work.extend((0..n as u32).map(|b| (j, b)));
+        }
+        if !self.work.is_empty() {
+            self.run_level(st, false);
+        }
+        self.world.clear();
+        st.world_overflow += self.exec.gather_world_more(self.plan.sync.iter().copied(), &mut self.world);
+        self.take_world();
+    }
+
+    /// A child of a despawning parent under relation `ri`: an `Orphaned` record for the policy
+    /// job, or (without it) the relation's policy applied here.
+    fn orphan(&mut self, c: Handle, ri: usize, r: &crate::game::Relation, end: u32) {
+        match self.orphan_cmd {
+            Some((_, stride, key, rel)) => {
+                let at = self.orphans.len();
+                self.orphans.resize(at + stride, 0);
+                self.orphans[at + key..at + key + 8].copy_from_slice(&c.0.to_ne_bytes());
+                self.orphans[at + rel..at + rel + 4].copy_from_slice(&(ri as u32).to_ne_bytes());
+            }
+            None => self.drop_child(c, r, end),
+        }
+    }
+
+    /// The relation policy job's command (spec 14 P3), if a sync-phase job consumes `Orphaned`.
+    fn resolve_sync(&mut self) {
+        self.orphan_cmd = self.sync_command("Orphaned", "relation");
+        self.release_cmd = self.sync_command("Released", "pattern");
+        for (cmd, buf) in [(self.orphan_cmd, &mut self.orphans), (self.release_cmd, &mut self.releases)] {
+            if let Some((_, stride, ..)) = cmd {
+                buf.reserve(256 * stride);
+            }
+        }
+        self.releasing.reserve(256);
+    }
+
+    /// A command a sync-phase job consumes: (type, stride, target offset, offset of `field`).
+    fn sync_command(&self, name: &str, field: &str) -> Option<(u32, usize, usize, usize)> {
+        let c = self.exec.command_id(name)?;
+        if !self.plan.sync.iter().any(|&j| self.exec.job(j).queue.as_ref().is_some_and(|q| q.command == c)) {
+            return None;
+        }
+        let l = &self.exec.stream(c)?.layout;
+        let off = l.fields.iter().find(|f| f.0 == field)?.1;
+        Some((c, l.stride, l.key?, off))
+    }
+
+    pub fn run_frame(&mut self, dt: f32) -> Result<FrameStats, FabricError> {
+        if self.orphan_cmd.is_none() && self.release_cmd.is_none() && !self.plan.sync.is_empty() {
+            self.resolve_sync();
+        }
+        let mut st = FrameStats::default();
+        // clock control (spec 14 P1): the engine's ClockControl as jobs and the host left it
+        if let Some((id, f)) = self.clock_control {
+            let fab = &self.fabric;
+            let mut scale = [1.0f32; 16];
+            for (g, fr) in f[..4].iter().enumerate() {
+                if let Some(v) = fab.read::<[f32; 4]>(id, *fr) {
+                    scale[g * 4..g * 4 + 4].copy_from_slice(&v);
+                }
+            }
+            let paused = fab.read::<u32>(id, f[4]).unwrap_or(0);
+            let n = self.clocks.count();
+            for (c, &sc) in scale.iter().enumerate().take(n).skip(1) {
+                if sc >= 0.0 && sc.is_finite() {
+                    self.clocks.set_scale(c as u8, sc);
+                }
+                self.clocks.set_paused(c as u8, paused >> c & 1 != 0);
+            }
+        }
         // clocks (spec 09 §3): every clock's step from the host's; each phase sees its own
         self.clocks.advance(dt);
         let (clock_dt, clock_time) = self.clocks.table();
@@ -483,7 +641,33 @@ impl Runtime {
             let frame = Frame { dt: clock_dt[c], clock: c as u32, time: clock_time[c], ..base };
             self.exec.set_frame(frame);
             let phase_t0 = std::time::Instant::now();
-            // spatial indexes the phase queries, as of the last sync point (M6a)
+            // spatial indexes the phase queries, as of the last sync point (M6a); first the cell
+            // jobs of the indexes that will be rebuilt or updated (spec 14 S4: the cells come from
+            // Slang)
+            if !self.plan.spatial.is_empty() {
+                self.cell_jobs.clear();
+                for k in 0..self.plan.spatial.len() {
+                    let j = self.plan.spatial[k];
+                    let jobs = self.plan.phases[pi].levels.iter().flatten().copied();
+                    if let Some(d) = self.exec.cell_job_domain(j)
+                        && self.exec.index_needs_cells(jobs, d, &self.fabric, self.host_dirty)
+                    {
+                        self.cell_jobs.push(j);
+                    }
+                }
+                if !self.cell_jobs.is_empty() {
+                    self.exec.advance_tick();
+                    self.work.clear();
+                    for k in 0..self.cell_jobs.len() {
+                        let j = self.cell_jobs[k];
+                        let n = self.exec.prepare(j, &self.fabric);
+                        self.work.extend((0..n as u32).map(|b| (j, b)));
+                    }
+                    if !self.work.is_empty() {
+                        self.run_level(&mut st, false);
+                    }
+                }
+            }
             let pool = &self.pool;
             let par = |task: &(dyn Fn(usize) + Sync)| pool.run(task);
             let jobs = self.plan.phases[pi].levels.iter().flatten().copied();
@@ -537,28 +721,7 @@ impl Runtime {
             // structural commands recorded by this phase's jobs join the host's
             self.world.clear();
             st.world_overflow += self.exec.gather_world(self.plan.phases[pi].levels.iter().flatten().copied(), &mut self.world);
-            for &c in &self.world {
-                match c {
-                    WorldCommand::Despawn(h) => self.commands.despawns.push(h),
-                    WorldCommand::Remove(h, comp) => self.commands.removes.push((h, comp)),
-                    WorldCommand::Add(h, comp, p) => self.commands.adds.push((h, comp, p)),
-                    WorldCommand::Push(h, comp, p) => self.commands.lists.push((h, comp, ListOp::Push(p))),
-                    WorldCommand::Clear(h, comp) => self.commands.lists.push((h, comp, ListOp::Clear)),
-                    WorldCommand::RemoveAt(h, comp, k) => self.commands.lists.push((h, comp, ListOp::RemoveAt(k))),
-                    WorldCommand::Spawn(p) => self.commands.job_spawns.push((p, NO_TEMPLATE)),
-                    WorldCommand::SpawnTemplate(t) => {
-                        // an unknown template keeps its provisional number and spawns nothing
-                        let p = self.game.templates.get(t as usize).map_or(se_fabric::PATTERN_NONE, |x| x.pattern);
-                        self.commands.job_spawns.push((p, t));
-                    }
-                    WorldCommand::Set(h, field, p) => self.commands.sets.push((h, field, p)),
-                    WorldCommand::Attach(child, parent, r) => self.commands.links.push((child, parent, r)),
-                    WorldCommand::ClockScale(..) | WorldCommand::ClockPause(..) => {
-                        st.clock_requests += 1;
-                        self.clock_ops.push(c);
-                    }
-                }
-            }
+            self.take_world();
             self.exec.advance_tick();
             self.sync_point(&mut st)?;
             // typed command buffers of this phase reach later phases (and the host) after it
@@ -635,26 +798,35 @@ impl Runtime {
         if self.commands.is_empty() {
             return Ok(());
         }
-        // despawns; relations may queue cascaded ones while we go (spec 10 §8.2)
+        // despawns; relations may queue cascaded ones while we go (spec 10 §8.2): their policy
+        // job runs on the orphaned children, round after round until nothing more cascades
         let mut i = 0;
-        while i < self.commands.despawns.len() {
-            let h = self.commands.despawns[i];
-            i += 1;
-            if !self.fabric.is_alive(h) {
-                continue;
+        loop {
+            while i < self.commands.despawns.len() {
+                let h = self.commands.despawns[i];
+                i += 1;
+                if !self.fabric.is_alive(h) {
+                    continue;
+                }
+                let p = self.fabric.pattern_of(h.id());
+                if self.game.is_protected(p) {
+                    st.scope_despawn_ignored += 1;
+                    continue;
+                }
+                self.unlink_despawned(h)?;
+                if self.game.pool(p).is_some() {
+                    if !self.post_release(h) {
+                        self.pool_release(h)?;
+                    }
+                    st.despawned += 1;
+                } else if self.fabric.despawn(h)? {
+                    st.despawned += 1;
+                }
             }
-            let p = self.fabric.pattern_of(h.id());
-            if self.game.is_protected(p) {
-                st.scope_despawn_ignored += 1;
-                continue;
+            if self.orphans.is_empty() && self.releases.is_empty() {
+                break;
             }
-            self.unlink_despawned(h)?;
-            if self.game.pool(p).is_some() {
-                self.pool_release(h)?;
-                st.despawned += 1;
-            } else if self.fabric.despawn(h)? {
-                st.despawned += 1;
-            }
+            self.run_relation_policy(st);
         }
         for i in 0..self.commands.removes.len() {
             let (h, c) = self.commands.removes[i];
@@ -691,6 +863,32 @@ impl Runtime {
         for x in &mut self.commands.links {
             x.0 = real(x.0);
             x.1 = real(x.1);
+        }
+        // handles in values (InstanceRef fields set or pushed in the frame that spawned their
+        // instance, e.g. a prefab's parts naming each other, spec 14 K4): every 2-word value whose
+        // low word is the provisional id
+        if !self.spawned.is_empty() {
+            let (spawned, payload) = (&self.spawned, self.exec.payload_mut());
+            let mut resolve = |(at, n): (u32, u32)| {
+                if !n.is_multiple_of(2) {
+                    return;
+                }
+                for k in (at as usize..(at + n) as usize).step_by(2) {
+                    if k + 1 < payload.len() && payload[k] == crate::PROVISIONAL_ID {
+                        let h = spawned.get(payload[k + 1] as usize).copied().unwrap_or(Handle::NULL);
+                        payload[k] = h.0 as u32;
+                        payload[k + 1] = (h.0 >> 32) as u32;
+                    }
+                }
+            };
+            for x in &self.commands.sets {
+                resolve(x.2);
+            }
+            for l in &self.commands.lists {
+                if let ListOp::Push(Some(v)) = l.2 {
+                    resolve(v);
+                }
+            }
         }
         for i in 0..self.commands.adds.len() {
             let (h, c, value) = self.commands.adds[i];
@@ -758,6 +956,13 @@ impl Runtime {
             let (p, c) = self.commands.spawns[i];
             self.spawn_of(p, NO_TEMPLATE, c, false, st)?;
         }
+        // released pooled instances become spares once their inactive values are written
+        for k in 0..self.releasing.len() {
+            let id = self.releasing[k];
+            let p = self.fabric.pattern_of(id);
+            self.pool_free[p as usize].push(id);
+        }
+        self.releasing.clear();
         self.commands.despawns.clear();
         self.commands.removes.clear();
         self.commands.adds.clear();
@@ -786,9 +991,7 @@ impl Runtime {
             for _ in 0..n {
                 match self.pool_acquire(p, st)? {
                     Some(id) => {
-                        if let Some(tp) = self.game.templates.get(t as usize) {
-                            tp.apply(&mut self.fabric, id);
-                        }
+                        self.apply_template(t, id);
                         self.mark_spawned(p, id..id + 1);
                         st.spawned += 1;
                         if record {
@@ -807,9 +1010,7 @@ impl Runtime {
         for r in 0..self.spawn_runs.len() {
             let run = self.spawn_runs[r].clone();
             for id in run.clone() {
-                if let Some(tp) = self.game.templates.get(t as usize) {
-                    tp.apply(&mut self.fabric, id);
-                }
+                self.apply_template(t, id);
                 if record {
                     self.spawned.push(self.fabric.handle(id));
                 }
@@ -883,6 +1084,39 @@ impl Runtime {
 
     /// Returns a live pooled instance to its pool: inactive, the inactive values written, a new
     /// generation (handles to it go stale).
+    /// Writes template `t`'s values into `id`: from its fabric blob (spec 14 P4) when the
+    /// templates are uploaded, otherwise from the host's table.
+    fn apply_template(&mut self, t: u32, id: u32) {
+        if t == NO_TEMPLATE {
+            return;
+        }
+        if let Some(c) = self.game.template_values
+            && crate::game::apply_rows(&mut self.fabric, c, t, id)
+        {
+            return;
+        }
+        if let Some(tp) = self.game.templates.get(t as usize) {
+            tp.apply(&mut self.fabric, id);
+        }
+    }
+
+    /// Releases a pooled instance through the pool release job (spec 14 P4): the generation is
+    /// bumped now (old handles go stale), the job tags it inactive and writes the inactive values
+    /// at this sync point, and it joins the free list at the end of the sync point.
+    fn post_release(&mut self, h: Handle) -> bool {
+        let Some((_, stride, key, pat)) = self.release_cmd else { return false };
+        let id = h.id();
+        let p = self.fabric.pattern_of(id);
+        self.fabric.bump_generation(id);
+        let h = self.fabric.handle(id);
+        let at = self.releases.len();
+        self.releases.resize(at + stride, 0);
+        self.releases[at + key..at + key + 8].copy_from_slice(&h.0.to_ne_bytes());
+        self.releases[at + pat..at + pat + 4].copy_from_slice(&(p as u32).to_ne_bytes());
+        self.releasing.push(id);
+        true
+    }
+
     fn pool_release(&mut self, h: Handle) -> Result<(), FabricError> {
         let id = h.id();
         let p = self.fabric.pattern_of(id);
@@ -929,7 +1163,7 @@ impl Runtime {
                 for k in 0..n {
                     let c = self.fabric.get(id, list).map(|b| Handle(u64::from_ne_bytes(b[k * 8..k * 8 + 8].try_into().unwrap())));
                     let Some(c) = c.filter(|&c| c != h && self.fabric.is_alive(c)) else { continue };
-                    self.drop_child(c, &r, end);
+                    self.orphan(c, ri, &r, end);
                 }
             }
             if let Some(one) = r.parent_one
@@ -937,7 +1171,7 @@ impl Runtime {
             {
                 let c = read_handle(&self.fabric, id, one);
                 if c != h && self.fabric.is_alive(c) {
-                    self.drop_child(c, &r, end);
+                    self.orphan(c, ri, &r, end);
                 }
             }
         }

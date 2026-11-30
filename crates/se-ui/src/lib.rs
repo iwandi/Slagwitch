@@ -205,8 +205,8 @@ impl Ui {
     }
 
     /// Slang the jobs see (append to the gameplay prelude): `FONT_<name>`, `ICONS_<set>` and
-    /// `ICON_<set>_<icon>` ids, `TEXT_<name>` strings and the `UiString` helpers that build text
-    /// and write it only through records (`ui_set_text`).
+    /// `ICON_<set>_<icon>` ids, `TEXT_<name>` strings and `ui_push_text`. The `UiString` helpers
+    /// are the module's prelude library (`ui/jobs/ui_lib.slang`, spec 14 §5).
     pub fn prelude(&self) -> String {
         let mut out = String::from("\n// ---- UI (spec 11 §6.4) ----\n");
         for (name, id) in &self.font_ids {
@@ -229,7 +229,6 @@ impl Ui {
                 writeln!(out, "public static const uint TEXT_{name} = {k}u;").unwrap();
             }
         }
-        out.push_str(UI_HELPERS);
         out.push_str("public void ui_push_text(inout UiString s, uint text)\n{\n    switch (text)\n    {\n");
         for (k, (_, text)) in self.strings.iter().enumerate() {
             let (n, w) = encode_text(text);
@@ -494,102 +493,3 @@ pub fn store_atlas(f: &mut Fabric, a: &se_font::Atlas) -> Result<u32, String> {
     };
     se_render::store_sdf_atlas(f, a.width, a.height, &a.pixels, &glyphs, &kerning, rec)
 }
-
-/// Text helpers of the prelude (spec 11 §6.4): build a `UiString`, compare it with what a
-/// `UiText` shows, write it with records only when it differs.
-const UI_HELPERS: &str = r#"
-public struct UiString
-{
-    public uint4 c[4];
-    public uint len;
-};
-
-public UiString ui_string()
-{
-    UiString s;
-    s.c[0] = uint4(0u);
-    s.c[1] = uint4(0u);
-    s.c[2] = uint4(0u);
-    s.c[3] = uint4(0u);
-    s.len = 0u;
-    return s;
-}
-
-// Appends a Latin-1 character (up to 64).
-public void ui_push(inout UiString s, uint ch)
-{
-    if (s.len >= 64u)
-        return;
-    uint i = s.len;
-    s.c[i >> 4][(i >> 2) & 3u] |= (ch & 0xFFu) << ((i & 3u) * 8u);
-    s.len = i + 1u;
-}
-
-// Appends `n` characters packed like UiText (static strings).
-public void ui_push_words(inout UiString s, uint4 w0, uint4 w1, uint4 w2, uint4 w3, uint n)
-{
-    uint4 w[4] = { w0, w1, w2, w3 };
-    for (uint i = 0u; i < n; ++i)
-        ui_push(s, (w[i >> 4][(i >> 2) & 3u] >> ((i & 3u) * 8u)) & 0xFFu);
-}
-
-// Appends `v` in decimal, at least `digits` digits (zero padded).
-public void ui_push_uint(inout UiString s, uint v, uint digits = 1u)
-{
-    uint d[10];
-    uint n = 0u;
-    do
-    {
-        d[n] = v % 10u;
-        v /= 10u;
-        n += 1u;
-    } while (v != 0u && n < 10u);
-    for (uint k = n; k < min(digits, 10u); ++k)
-        ui_push(s, 48u);
-    for (uint k = n; k > 0u; --k)
-        ui_push(s, 48u + d[k - 1u]);
-}
-
-// Appends `v` with thousands separators.
-public void ui_push_grouped(inout UiString s, uint v, uint sep = 44u)
-{
-    uint d[10];
-    uint n = 0u;
-    do
-    {
-        d[n] = v % 10u;
-        v /= 10u;
-        n += 1u;
-    } while (v != 0u && n < 10u);
-    for (uint k = n; k > 0u; --k)
-    {
-        ui_push(s, 48u + d[k - 1u]);
-        if (k > 1u && (k - 1u) % 3u == 0u)
-            ui_push(s, sep);
-    }
-}
-
-public bool ui_same(UiText t, UiString s)
-{
-    return t.len == s.len && all(t.c0 == s.c[0]) && all(t.c1 == s.c[1]) && all(t.c2 == s.c[2]) && all(t.c3 == s.c[3]);
-}
-
-// Writes `s` into the UiText of `h` at the sync point (5 records).
-public void ui_set_text(WorldCommands world, uint64_t h, UiString s)
-{
-    world.set(h, FIELD_UiText_len, s.len);
-    world.set(h, FIELD_UiText_c0, s.c[0]);
-    world.set(h, FIELD_UiText_c1, s.c[1]);
-    world.set(h, FIELD_UiText_c2, s.c[2]);
-    world.set(h, FIELD_UiText_c3, s.c[3]);
-}
-
-// Writes `s` if `t` (the current text of `h`) shows something else; true if it wrote.
-public bool ui_update_text(WorldCommands world, uint64_t h, UiText t, UiString s)
-{
-    if (ui_same(t, s))
-        return false;
-    ui_set_text(world, h, s);
-    return true;
-}
-"#;

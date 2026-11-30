@@ -1,0 +1,89 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The HUD (spec 11 §6.5): per-player panels (name, score, multiplier), lives, the best score, the
+// join prompt and the game-over banner. `Hud.kind` says what a widget shows (HUD_* in game.slang):
+// 0 player panel, 1 name, 2 score, 3 multiplier, 4 life, 5 best, 6 banner, 7 final score, 8 join,
+// 9 engine statistics. Jobs fill the texts and show and hide the widgets.
+Ui(
+    screens: {
+        "hud": (anchor: Fill, layer: 1, children: [
+            (name: "players", anchor: TopLeft, offset: (20.0, 16.0), size: (1248.0, 76.0),
+             stack: (axis: Horizontal, spacing: 16.0, item: (300.0, 76.0)),
+             children: [
+                (name: "p1", pattern: "hud_panel", values: {"Hud.kind": 0, "Hud.slot": 0},
+                 panel: (color: (0.0, 0.02, 0.05, 0.55), radius: 10.0, border: 2.0, border_color: (0.3, 0.9, 1.0, 0.9)),
+                 children: [
+                    (name: "name", pattern: "hud_text", values: {"Hud.kind": 1, "Hud.slot": 0}, anchor: TopLeft, offset: (14.0, 8.0), size: (140.0, 26.0),
+                     text: (font: "hud", size: 20.0, color: (0.3, 0.9, 1.0, 1.0), glow: 0.08, glow_color: (0.3, 0.9, 1.0, 0.5))),
+                    (name: "mult", pattern: "hud_text", values: {"Hud.kind": 3, "Hud.slot": 0}, anchor: TopRight, offset: (-14.0, 8.0), size: (120.0, 26.0),
+                     text: (font: "hud", size: 20.0, align: Right, color: (1.0, 1.0, 1.0, 0.85))),
+                    (name: "score", pattern: "hud_text", values: {"Hud.kind": 2, "Hud.slot": 0}, anchor: Bottom, offset: (0.0, -4.0), size: (272.0, 40.0),
+                     text: (font: "hud", size: 32.0, align: Right, valign: Bottom, glow: 0.1, glow_color: (0.3, 0.9, 1.0, 0.6))),
+                 ]),
+                (name: "p2", pattern: "hud_panel", values: {"Hud.kind": 0, "Hud.slot": 1},
+                 panel: (color: (0.05, 0.0, 0.04, 0.55), radius: 10.0, border: 2.0, border_color: (1.0, 0.35, 0.85, 0.9)),
+                 children: [
+                    (name: "name", pattern: "hud_text", values: {"Hud.kind": 1, "Hud.slot": 1}, anchor: TopLeft, offset: (14.0, 8.0), size: (140.0, 26.0),
+                     text: (font: "hud", size: 20.0, color: (1.0, 0.35, 0.85, 1.0), glow: 0.08, glow_color: (1.0, 0.35, 0.85, 0.5))),
+                    (name: "mult", pattern: "hud_text", values: {"Hud.kind": 3, "Hud.slot": 1}, anchor: TopRight, offset: (-14.0, 8.0), size: (120.0, 26.0),
+                     text: (font: "hud", size: 20.0, align: Right, color: (1.0, 1.0, 1.0, 0.85))),
+                    (name: "score", pattern: "hud_text", values: {"Hud.kind": 2, "Hud.slot": 1}, anchor: Bottom, offset: (0.0, -4.0), size: (272.0, 40.0),
+                     text: (font: "hud", size: 32.0, align: Right, valign: Bottom, glow: 0.1, glow_color: (1.0, 0.35, 0.85, 0.6))),
+                 ]),
+                (name: "p3", pattern: "hud_panel", values: {"Hud.kind": 0, "Hud.slot": 2},
+                 panel: (color: (0.05, 0.04, 0.0, 0.55), radius: 10.0, border: 2.0, border_color: (1.0, 0.85, 0.25, 0.9)),
+                 children: [
+                    (name: "name", pattern: "hud_text", values: {"Hud.kind": 1, "Hud.slot": 2}, anchor: TopLeft, offset: (14.0, 8.0), size: (140.0, 26.0),
+                     text: (font: "hud", size: 20.0, color: (1.0, 0.85, 0.25, 1.0), glow: 0.08, glow_color: (1.0, 0.85, 0.25, 0.5))),
+                    (name: "mult", pattern: "hud_text", values: {"Hud.kind": 3, "Hud.slot": 2}, anchor: TopRight, offset: (-14.0, 8.0), size: (120.0, 26.0),
+                     text: (font: "hud", size: 20.0, align: Right, color: (1.0, 1.0, 1.0, 0.85))),
+                    (name: "score", pattern: "hud_text", values: {"Hud.kind": 2, "Hud.slot": 2}, anchor: Bottom, offset: (0.0, -4.0), size: (272.0, 40.0),
+                     text: (font: "hud", size: 32.0, align: Right, valign: Bottom, glow: 0.1, glow_color: (1.0, 0.85, 0.25, 0.6))),
+                 ]),
+                (name: "p4", pattern: "hud_panel", values: {"Hud.kind": 0, "Hud.slot": 3},
+                 panel: (color: (0.0, 0.05, 0.01, 0.55), radius: 10.0, border: 2.0, border_color: (0.4, 1.0, 0.5, 0.9)),
+                 children: [
+                    (name: "name", pattern: "hud_text", values: {"Hud.kind": 1, "Hud.slot": 3}, anchor: TopLeft, offset: (14.0, 8.0), size: (140.0, 26.0),
+                     text: (font: "hud", size: 20.0, color: (0.4, 1.0, 0.5, 1.0), glow: 0.08, glow_color: (0.4, 1.0, 0.5, 0.5))),
+                    (name: "mult", pattern: "hud_text", values: {"Hud.kind": 3, "Hud.slot": 3}, anchor: TopRight, offset: (-14.0, 8.0), size: (120.0, 26.0),
+                     text: (font: "hud", size: 20.0, align: Right, color: (1.0, 1.0, 1.0, 0.85))),
+                    (name: "score", pattern: "hud_text", values: {"Hud.kind": 2, "Hud.slot": 3}, anchor: Bottom, offset: (0.0, -4.0), size: (272.0, 40.0),
+                     text: (font: "hud", size: 32.0, align: Right, valign: Bottom, glow: 0.1, glow_color: (0.4, 1.0, 0.5, 0.6))),
+                 ]),
+             ]),
+            (name: "best", pattern: "hud_text", values: {"Hud.kind": 5}, anchor: TopRight, offset: (-20.0, 16.0), size: (360.0, 34.0),
+             text: (font: "hud", size: 24.0, align: Right, color: (1.0, 1.0, 1.0, 0.9), outline: 0.04, outline_color: (0.0, 0.0, 0.0, 0.8))),
+            // five slots; the team's lives show from the right
+            (name: "lives", anchor: TopRight, offset: (-20.0, 56.0), size: (174.0, 30.0),
+             stack: (axis: Horizontal, spacing: 6.0, item: (30.0, 30.0)),
+             children: [
+                (name: "life{i}", pattern: "hud_icon", repeat: 5, values: {"Hud.kind": 4, "Hud.slot": "{i}"},
+                 icon: (set: "hud", icon: "ship", color: (0.55, 0.95, 1.0, 1.0))),
+             ]),
+            (name: "join", pattern: "hud_text", values: {"Hud.kind": 8}, anchor: Bottom, offset: (0.0, -28.0), size: (1100.0, 44.0),
+             text: (font: "hud", size: 28.0, align: Center, valign: Middle, glow: 0.12, glow_color: (0.3, 0.9, 1.0, 0.7),
+                    string: "PRESS ENTER OR START TO JOIN")),
+            (name: "banner", pattern: "hud_panel", values: {"Hud.kind": 6}, anchor: Center, size: (780.0, 250.0), visible: false,
+             panel: (color: (0.03, 0.0, 0.06, 0.72), radius: 18.0, border: 3.0, border_color: (1.0, 0.25, 0.8, 1.0),
+                     shadow: 28.0, shadow_color: (1.0, 0.2, 0.8, 0.35)),
+             children: [
+                (name: "title", anchor: Top, offset: (0.0, 26.0), size: (740.0, 110.0),
+                 text: (font: "hud", size: 92.0, align: Center, valign: Middle, outline: 0.03, outline_color: (1.0, 0.3, 0.85, 1.0),
+                        glow: 0.12, glow_color: (1.0, 0.2, 0.8, 0.8), string: "GAME OVER")),
+                (name: "final", pattern: "hud_text", values: {"Hud.kind": 7}, anchor: Bottom, offset: (0.0, -34.0), size: (740.0, 56.0),
+                 text: (font: "hud", size: 38.0, align: Center, valign: Middle, color: (1.0, 1.0, 1.0, 0.95))),
+             ]),
+            (name: "perf", pattern: "hud_text", values: {"Hud.kind": 9}, anchor: BottomLeft, offset: (12.0, -8.0), size: (900.0, 22.0),
+             text: (font: "hud", size: 15.0, valign: Bottom, color: (0.55, 0.65, 0.8, 0.7))),
+        ]),
+    },
+    strings: {
+        "best": "BEST ",
+        "score": "SCORE ",
+        "ai": "DEMO",
+        "enemies": " enemies  ",
+        "sparks": " sparks   sim ",
+        "gpu": " ms  gpu ",
+        "fps_sep": " ms  ",
+        "fps": " fps",
+    },
+)

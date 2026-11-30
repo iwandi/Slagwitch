@@ -62,7 +62,18 @@ pub struct PhasePlan {
 pub struct Plan {
     /// A sync point (structural commands) follows every phase.
     pub phases: Vec<PhasePlan>,
+    /// Jobs of phase `sync` (spec 14 P3): run inside sync points by the runtime, on the commands
+    /// it posts there (relation policies), never in a phase.
+    pub sync: Vec<JobId>,
+    /// Jobs of phase `spatial` (spec 14 S4): the spatial domains' cell jobs, run by the runtime
+    /// right before an index build that needs fresh cells.
+    pub spatial: Vec<JobId>,
 }
+
+/// The phase name of jobs the runtime runs inside sync points (spec 14 P3).
+pub const SYNC_PHASE: &str = "sync";
+/// The phase name of the spatial domains' cell jobs (spec 14 S4).
+pub const SPATIAL_PHASE: &str = "spatial";
 
 impl Plan {
     /// Human-readable plan dump (spec 03 §8).
@@ -190,16 +201,18 @@ pub fn solve(ex: &Executor, opts: &SolveOptions) -> Result<Solved, Vec<String>> 
 
     // phase order
     let mut phases = opts.phases.clone();
+    // engine phases outside the pipeline: run by the runtime itself
+    let is_sync = |i: usize| job(i).decl.phase == SYNC_PHASE || job(i).decl.phase == SPATIAL_PHASE;
     if phases.is_empty() {
         for i in 0..n {
-            if !phases.contains(&job(i).decl.phase) {
+            if !is_sync(i) && !phases.contains(&job(i).decl.phase) {
                 phases.push(job(i).decl.phase.clone());
             }
         }
     }
     let phase_of = |i: usize| phases.iter().position(|p| *p == job(i).decl.phase);
     for i in 0..n {
-        if phase_of(i).is_none() {
+        if phase_of(i).is_none() && !is_sync(i) {
             errs.push(format!(
                 "job {}: phase \"{}\" is not in the pipeline (phases: {})",
                 job(i).name(),
@@ -212,6 +225,9 @@ pub fn solve(ex: &Executor, opts: &SolveOptions) -> Result<Solved, Vec<String>> 
     // producer of a Commands<E> consumer's command type must run in an earlier phase than the consumer.
     for i in 0..n {
         let Some(ib) = &job(i).queue else { continue };
+        if is_sync(i) {
+            continue; // its commands come from the runtime
+        }
         let (Some(pc), ename) = (phase_of(i), ex.command_name(ib.command)) else { continue };
         let producers: Vec<usize> = (0..n).filter(|&p| job(p).buffers.iter().any(|e| e.command == ib.command)).collect();
         if producers.is_empty() {
@@ -375,5 +391,7 @@ pub fn solve(ex: &Executor, opts: &SolveOptions) -> Result<Solved, Vec<String>> 
         let clock = opts.phase_clocks.iter().find(|(p, _)| p == pname).and_then(|(_, c)| clocks.id(c)).unwrap_or(crate::CLOCK_GAME);
         plan.phases.push(PhasePlan { name: pname.clone(), levels, repeat, clock });
     }
+    plan.sync = (0..n).filter(|&i| job(i).decl.phase == SYNC_PHASE).map(JobId).collect();
+    plan.spatial = (0..n).filter(|&i| job(i).decl.phase == SPATIAL_PHASE).map(JobId).collect();
     if errs.is_empty() { Ok(Solved { plan, warnings }) } else { Err(errs) }
 }

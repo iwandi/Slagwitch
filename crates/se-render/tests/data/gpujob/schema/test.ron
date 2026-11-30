@@ -2,15 +2,6 @@
 // GPU job test (spec 12 W1): mirrored inputs, a link for a lookup, two GPU-resident outputs.
 Schema(
     components: {
-        "Transform": (
-            fields: [
-                (name: "pos", ty: F32x3),
-                (name: "rot", ty: F32x4, default: [0.0, 0.0, 0.0, 1.0]),
-                (name: "scale", ty: F32x3, default: [1.0, 1.0, 1.0]),
-            ],
-            gpu: Mirror,
-        ),
-        "Renderable": (fields: [ (name: "mesh", ty: U32), (name: "color", ty: F32x4, default: [1.0, 1.0, 1.0, 1.0]) ], gpu: Mirror),
         "Seed": (fields: [ (name: "k", ty: F32) ], gpu: Mirror),
         "Link": (fields: [ (name: "to", ty: InstanceRef) ], gpu: Mirror),
         // written by the GPU jobs

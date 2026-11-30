@@ -14,8 +14,3 @@ se-slang = { path = "../se-slang" }
 se-exec = { path = "../se-exec" }
 se-input = { path = "../se-input" }
 se-schema = { path = "../se-schema" }
-
-[dev-dependencies]
-se-game = { path = "../se-game" }
-se-ui = { path = "../se-ui" }
-se-nav = { path = "../se-nav" }

@@ -1,10 +1,9 @@
-//! Input devices and action mapping (spec 10 §3.3, §3.4). No engine dependencies besides the
-//! config types: the window feeds raw events, `Devices` keeps keyboard, mouse and gamepad state
-//! (XInput, loaded at run time), and `ActionMap` turns a device set and a scheme from
-//! `input/*.ron` into one value per action, with button edges. Allocation-free per frame.
+//! Input devices (spec 10 §3.3, spec 14 §6). No engine dependencies: the window feeds raw
+//! events, `Devices` keeps keyboard, mouse and gamepad state (XInput, loaded at run time) and
+//! hands it out as a `DeviceState`, which the app writes into the input module's `InputDevices`
+//! singleton. Action mapping, join-in and AI fill are the gameplay module's Slang jobs.
+//! Allocation-free per frame.
 mod xinput;
-
-use se_schema::gameplay::{ActionKind, Binding, Input};
 
 /// A raw event from the window (Win32 messages, already decoded).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,7 +22,7 @@ pub enum RawEvent {
     Resize(u32, u32),
 }
 
-/// Virtual-key code of a key name (see `se_schema::gameplay::Binding`).
+/// Virtual-key code of a key name (the names of `input/*.ron` bindings).
 pub fn key_code(name: &str) -> Option<u32> {
     let b = name.as_bytes();
     if b.len() == 1 && (b[0].is_ascii_uppercase() || b[0].is_ascii_digit()) {
@@ -204,292 +203,94 @@ impl Devices {
     }
 }
 
-/// Which devices drive one player.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    /// The keyboard and the mouse.
-    KeyboardMouse,
-    /// Gamepad k.
-    Pad(usize),
-    /// Every device (single-player mode): the strongest input per action wins.
-    All,
-}
-
-/// One action's value.
+/// The devices' state as the input module's `InputDevices` holds it (spec 14 §6): key bits
+/// (256, by virtual-key code) now and last frame, mouse buttons (bit 0 left, 1 right, 2 middle),
+/// the cursor in NDC, the wheel, whether the keyboard or mouse was used this frame, and per pad
+/// (lane k): connected bits, buttons now and last frame, sticks and triggers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ActionValue {
-    pub kind: Option<ActionKind>,
-    /// Button bits (`BTN_*`), or 0.
-    pub bits: u32,
-    pub axis: [f32; 2],
+pub struct DeviceState {
+    pub keys: [u32; 8],
+    pub keys_prev: [u32; 8],
+    pub mouse: u32,
+    pub mouse_prev: u32,
+    pub cursor: [f32; 2],
+    pub wheel: f32,
+    pub kbm_active: u32,
+    pub connected: u32,
+    pub connected_prev: u32,
+    pub buttons: [u32; 4],
+    pub buttons_prev: [u32; 4],
+    pub left_x: [f32; 4],
+    pub left_y: [f32; 4],
+    pub right_x: [f32; 4],
+    pub right_y: [f32; 4],
+    pub lt: [f32; 4],
+    pub rt: [f32; 4],
 }
 
-pub const BTN_HELD: u32 = 1;
-pub const BTN_PRESSED: u32 = 2;
-pub const BTN_RELEASED: u32 = 4;
-
-/// A binding resolved to codes.
-#[derive(Clone, Debug)]
-enum Bind {
-    Key(u32),
-    Keys1D(u32, u32),
-    Keys2D([u32; 4]),
-    Mouse(u8),
-    Cursor,
-    CursorFrom,
-    Stick(bool, f32),
-    Trigger(bool, f32),
-    Pad(u16),
-    Any(Vec<Bind>),
-}
-
-impl Bind {
-    fn of(b: &Binding) -> Result<Bind, String> {
-        let key = |k: &str| key_code(k).ok_or_else(|| format!("unknown key \"{k}\""));
-        let side = |s: &str| match s {
-            "Left" => Ok(false),
-            "Right" => Ok(true),
-            _ => Err(format!("unknown side \"{s}\" (Left, Right)")),
+impl Devices {
+    /// This frame's state (after the events and `poll_pads`).
+    pub fn state(&self) -> DeviceState {
+        let bits = |k: &[bool; 256]| {
+            let mut w = [0u32; 8];
+            for (i, &d) in k.iter().enumerate() {
+                w[i >> 5] |= (d as u32) << (i & 31);
+            }
+            w
         };
-        Ok(match b {
-            Binding::Key(k) => Bind::Key(key(k)?),
-            Binding::Keys1D { neg, pos } => Bind::Keys1D(key(neg)?, key(pos)?),
-            Binding::Keys2D { up, down, left, right } => Bind::Keys2D([key(up)?, key(down)?, key(left)?, key(right)?]),
-            Binding::Mouse(m) => Bind::Mouse(match m.as_str() {
-                "Left" => 0,
-                "Right" => 1,
-                "Middle" => 2,
-                _ => return Err(format!("unknown mouse button \"{m}\"")),
-            }),
-            Binding::Cursor => Bind::Cursor,
-            Binding::CursorFrom { .. } => Bind::CursorFrom,
-            Binding::Stick { side: s, deadzone } => Bind::Stick(side(s)?, *deadzone as f32),
-            Binding::Trigger { side: s, threshold } => Bind::Trigger(side(s)?, *threshold as f32),
-            Binding::Pad(p) => Bind::Pad(pad_button(p).ok_or_else(|| format!("unknown pad button \"{p}\""))?),
-            Binding::Any(v) => Bind::Any(v.iter().map(Bind::of).collect::<Result<_, _>>()?),
-        })
-    }
-
-    /// The binding's raw value: (pressed-ness in [0, 1], axis). Keyboard and mouse bindings read
-    /// nothing for a pad source and the reverse.
-    fn read(&self, d: &Devices, src: Source, anchor: Option<[f32; 2]>) -> (f32, [f32; 2]) {
-        let kbm = matches!(src, Source::KeyboardMouse | Source::All);
-        let pads: &[Pad] = match src {
-            Source::Pad(k) => std::slice::from_ref(&d.pads[k.min(PADS - 1)]),
-            Source::All => &d.pads,
-            Source::KeyboardMouse => &[],
+        let mouse = |b: &[bool; 3]| b.iter().enumerate().fold(0u32, |m, (i, &d)| m | (d as u32) << i);
+        let mut s = DeviceState {
+            keys: bits(&self.keys),
+            keys_prev: bits(&self.keys_prev),
+            mouse: mouse(&self.buttons),
+            mouse_prev: mouse(&self.buttons_prev),
+            cursor: self.cursor_ndc(),
+            wheel: self.wheel,
+            kbm_active: self.kbm_active as u32,
+            ..Default::default()
         };
-        let k = |vk: u32| if kbm && d.key(vk) { 1.0 } else { 0.0 };
-        let strongest =
-            |vals: &mut dyn Iterator<Item = (f32, [f32; 2])>| vals.fold((0.0f32, [0.0f32; 2]), |a, b| if b.0 > a.0 { b } else { a });
-        match self {
-            Bind::Key(vk) => (k(*vk), [k(*vk), 0.0]),
-            Bind::Keys1D(neg, pos) => {
-                let v = k(*pos) - k(*neg);
-                (v.abs(), [v, 0.0])
-            }
-            Bind::Keys2D([up, down, left, right]) => {
-                let mut v = [k(*right) - k(*left), k(*up) - k(*down)];
-                let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
-                if l > 1.0 {
-                    v = [v[0] / l, v[1] / l];
-                }
-                (l.min(1.0), v)
-            }
-            Bind::Mouse(b) => {
-                let v = if kbm && d.mouse(*b) { 1.0 } else { 0.0 };
-                (v, [v, 0.0])
-            }
-            Bind::Cursor if kbm => (1.0, d.cursor_ndc()),
-            Bind::CursorFrom if kbm => match anchor {
-                Some(a) => {
-                    let c = d.cursor_ndc();
-                    let v = [c[0] - a[0], c[1] - a[1]];
-                    let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
-                    if l > 1e-4 { (1.0, [v[0] / l, v[1] / l]) } else { (0.0, [0.0; 2]) }
-                }
-                None => (0.0, [0.0; 2]),
-            },
-            Bind::Cursor | Bind::CursorFrom => (0.0, [0.0; 2]),
-            Bind::Stick(right, dead) => strongest(&mut pads.iter().filter(|p| p.connected).map(|p| {
-                let s = if *right { p.right } else { p.left };
-                let l = (s[0] * s[0] + s[1] * s[1]).sqrt();
-                if l <= *dead || l == 0.0 {
-                    (0.0, [0.0; 2])
-                } else {
-                    // radial deadzone, rescaled so the edge of the dead zone reads 0
-                    let m = ((l - dead) / (1.0 - dead)).min(1.0);
-                    (m, [s[0] / l * m, s[1] / l * m])
-                }
-            })),
-            Bind::Trigger(right, threshold) => strongest(&mut pads.iter().filter(|p| p.connected).map(|p| {
-                let t = if *right { p.rt } else { p.lt };
-                let v = if t > *threshold { t } else { 0.0 };
-                (v, [v, 0.0])
-            })),
-            Bind::Pad(bits) => {
-                let v = if pads.iter().any(|p| p.connected && p.buttons & bits != 0) { 1.0 } else { 0.0 };
-                (v, [v, 0.0])
-            }
-            Bind::Any(v) => strongest(&mut v.iter().map(|b| b.read(d, src, anchor))),
+        for k in 0..PADS {
+            let (p, q) = (&self.pads[k], &self.pads_prev[k]);
+            s.connected |= (p.connected as u32) << k;
+            s.connected_prev |= (q.connected as u32) << k;
+            s.buttons[k] = p.buttons as u32;
+            s.buttons_prev[k] = q.buttons as u32;
+            s.left_x[k] = p.left[0];
+            s.left_y[k] = p.left[1];
+            s.right_x[k] = p.right[0];
+            s.right_y[k] = p.right[1];
+            s.lt[k] = p.lt;
+            s.rt[k] = p.rt;
         }
-    }
-}
-
-/// The actions of `input/*.ron` and their schemes, resolved; per player the previous button state
-/// for edges.
-pub struct ActionMap {
-    /// (name, kind) in name order (the `PlayerInput` field order).
-    pub actions: Vec<(String, ActionKind)>,
-    schemes: Vec<(String, Vec<Option<Bind>>)>,
-}
-
-impl ActionMap {
-    pub fn new(input: &Input) -> Result<ActionMap, String> {
-        let actions: Vec<(String, ActionKind)> = input.actions.iter().map(|(n, k)| (n.clone(), *k)).collect();
-        let mut schemes = Vec::new();
-        for (name, binds) in &input.schemes {
-            let mut row = vec![None; actions.len()];
-            for (action, b) in binds {
-                let k = actions.iter().position(|a| &a.0 == action).ok_or_else(|| format!("scheme {name}: no action {action}"))?;
-                row[k] = Some(Bind::of(b).map_err(|e| format!("scheme {name}, {action}: {e}"))?);
-            }
-            schemes.push((name.clone(), row));
-        }
-        Ok(ActionMap { actions, schemes })
-    }
-
-    pub fn scheme(&self, name: &str) -> Option<usize> {
-        self.schemes.iter().position(|s| s.0 == name)
-    }
-
-    pub fn action(&self, name: &str) -> Option<usize> {
-        self.actions.iter().position(|a| a.0 == name)
-    }
-
-    /// Evaluates the schemes `schemes` for source `src` into `out` (one value per action; the
-    /// strongest scheme wins). `held` keeps each button's previous state for its edges.
-    pub fn eval(&self, d: &Devices, src: Source, schemes: &[usize], anchor: Option<[f32; 2]>, held: &mut [bool], out: &mut [ActionValue]) {
-        for (k, (_, kind)) in self.actions.iter().enumerate() {
-            let mut best = (0.0f32, [0.0f32; 2]);
-            for &s in schemes {
-                if let Some(Some(b)) = self.schemes.get(s).map(|x| &x.1[k]) {
-                    let v = b.read(d, src, anchor);
-                    if v.0 > best.0 {
-                        best = v;
-                    }
-                }
-            }
-            let mut v = ActionValue { kind: Some(*kind), ..Default::default() };
-            match kind {
-                ActionKind::Button => {
-                    let now = best.0 >= 0.5;
-                    let was = held[k];
-                    v.bits = if now { BTN_HELD } else { 0 }
-                        | if now && !was { BTN_PRESSED } else { 0 }
-                        | if !now && was { BTN_RELEASED } else { 0 };
-                    held[k] = now;
-                }
-                ActionKind::Axis1 => v.axis = [best.1[0], 0.0],
-                ActionKind::Axis2 => v.axis = best.1,
-            }
-            out[k] = v;
-        }
+        s
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    fn map() -> ActionMap {
-        let mut actions = BTreeMap::new();
-        actions.insert("move".to_string(), ActionKind::Axis2);
-        actions.insert("fire".to_string(), ActionKind::Button);
-        actions.insert("aim".to_string(), ActionKind::Axis2);
-        actions.insert("throttle".to_string(), ActionKind::Axis1);
-        let mut kbm = BTreeMap::new();
-        kbm.insert("move".into(), Binding::Keys2D { up: "W".into(), down: "S".into(), left: "A".into(), right: "D".into() });
-        kbm.insert("fire".into(), Binding::Any(vec![Binding::Mouse("Left".into()), Binding::Key("Space".into())]));
-        kbm.insert("aim".into(), Binding::CursorFrom { anchor: "player".into() });
-        kbm.insert("throttle".into(), Binding::Keys1D { neg: "Q".into(), pos: "E".into() });
-        let mut pad = BTreeMap::new();
-        pad.insert("move".into(), Binding::Stick { side: "Left".into(), deadzone: 0.2 });
-        pad.insert("aim".into(), Binding::Stick { side: "Right".into(), deadzone: 0.25 });
-        pad.insert("fire".into(), Binding::Trigger { side: "Right".into(), threshold: 0.3 });
-        pad.insert("throttle".into(), Binding::Trigger { side: "Left".into(), threshold: 0.0 });
-        let mut schemes = BTreeMap::new();
-        schemes.insert("keyboard_mouse".to_string(), kbm);
-        schemes.insert("gamepad".to_string(), pad);
-        ActionMap::new(&Input { actions, schemes }).unwrap()
-    }
-
-    #[test]
-    fn keyboard_and_mouse_bindings() {
-        let (m, mut d) = (map(), Devices::headless());
-        let kbm = m.scheme("keyboard_mouse").unwrap();
-        let (mut held, mut out) = (vec![false; 4], vec![ActionValue::default(); 4]);
-        let (mv, fire, aim, thr) =
-            (m.action("move").unwrap(), m.action("fire").unwrap(), m.action("aim").unwrap(), m.action("throttle").unwrap());
-        d.feed(RawEvent::Resize(200, 100));
-        d.feed(RawEvent::Key(key_code("W").unwrap(), true));
-        d.feed(RawEvent::Key(key_code("D").unwrap(), true));
-        d.feed(RawEvent::Key(key_code("E").unwrap(), true));
-        d.feed(RawEvent::MouseMove(200, 50)); // right edge, middle height
-        m.eval(&d, Source::KeyboardMouse, &[kbm], Some([0.0, 0.0]), &mut held, &mut out);
-        let s = std::f32::consts::FRAC_1_SQRT_2;
-        assert!((out[mv].axis[0] - s).abs() < 1e-6 && (out[mv].axis[1] - s).abs() < 1e-6, "diagonal normalized");
-        assert_eq!(out[aim].axis, [1.0, 0.0], "cursor direction from the anchor");
-        assert_eq!(out[thr].axis[0], 1.0);
-        assert_eq!(out[fire].bits, 0);
-        // edges over frames: press, hold, release
-        let mut bits = Vec::new();
-        for down in [true, true, false, false] {
-            d.begin_frame();
-            d.feed(RawEvent::MouseButton(0, down));
-            m.eval(&d, Source::KeyboardMouse, &[kbm], None, &mut held, &mut out);
-            bits.push(out[fire].bits);
-        }
-        assert_eq!(bits, [BTN_HELD | BTN_PRESSED, BTN_HELD, BTN_RELEASED, 0]);
-        // focus loss releases everything
-        d.feed(RawEvent::FocusLost);
-        m.eval(&d, Source::KeyboardMouse, &[kbm], None, &mut held, &mut out);
-        assert_eq!(out[mv].axis, [0.0, 0.0]);
-        // a pad source does not read the keyboard
-        d.feed(RawEvent::Key(key_code("W").unwrap(), true));
-        m.eval(&d, Source::Pad(0), &[kbm], None, &mut held, &mut out);
-        assert_eq!(out[mv].axis, [0.0, 0.0]);
-    }
-
-    #[test]
-    fn gamepad_bindings_and_single_player_merge() {
-        let (m, mut d) = (map(), Devices::headless());
-        let (kbm, pad) = (m.scheme("keyboard_mouse").unwrap(), m.scheme("gamepad").unwrap());
-        let (mut held, mut out) = (vec![false; 4], vec![ActionValue::default(); 4]);
-        let (mv, fire) = (m.action("move").unwrap(), m.action("fire").unwrap());
-        d.set_pad(1, Pad { connected: true, left: [0.1, 0.1], rt: 0.9, ..Default::default() });
-        m.eval(&d, Source::Pad(1), &[pad], None, &mut held, &mut out);
-        assert_eq!(out[mv].axis, [0.0, 0.0], "inside the dead zone");
-        assert_eq!(out[fire].bits, BTN_HELD | BTN_PRESSED);
-        d.set_pad(1, Pad { connected: true, left: [0.0, 1.0], ..Default::default() });
-        m.eval(&d, Source::Pad(1), &[pad], None, &mut held, &mut out);
-        assert_eq!(out[mv].axis, [0.0, 1.0], "full deflection");
-        assert_eq!(out[fire].bits, BTN_RELEASED);
-        // pad 0 is not pad 1
-        m.eval(&d, Source::Pad(0), &[pad], None, &mut held, &mut out);
-        assert_eq!(out[mv].axis, [0.0, 0.0]);
-        // single player: every device through every scheme, the strongest wins
-        d.feed(RawEvent::Key(key_code("A").unwrap(), true));
-        d.set_pad(1, Pad { connected: true, left: [0.0, 0.5], ..Default::default() });
-        m.eval(&d, Source::All, &[kbm, pad], None, &mut held, &mut out);
-        assert_eq!(out[mv].axis, [-1.0, 0.0], "the key beats the half-deflected stick");
-    }
 
     #[test]
     fn key_names() {
         assert_eq!((key_code("A"), key_code("7"), key_code("F12"), key_code("Space")), (Some(0x41), Some(0x37), Some(0x7B), Some(0x20)));
         assert_eq!(key_code("Nope"), None);
         assert_eq!(pad_button("Start"), Some(0x10));
+    }
+
+    #[test]
+    fn state_bits_and_edges() {
+        let mut d = Devices::headless();
+        d.feed(RawEvent::Resize(200, 100));
+        d.feed(RawEvent::Key(key_code("D").unwrap(), true));
+        d.feed(RawEvent::MouseButton(1, true));
+        d.feed(RawEvent::MouseMove(150, 25));
+        d.set_pad(2, Pad { connected: true, buttons: 0x1000, left: [0.5, -1.0], rt: 0.75, ..Default::default() });
+        let s = d.state();
+        assert_eq!(s.keys[0x44 >> 5], 1 << (0x44 & 31));
+        assert_eq!((s.mouse, s.kbm_active, s.cursor), (2, 1, [0.5, 0.5]));
+        assert_eq!((s.connected, s.buttons[2], s.left_x[2], s.left_y[2], s.rt[2]), (4, 0x1000, 0.5, -1.0, 0.75));
+        d.begin_frame();
+        let s = d.state();
+        assert_eq!((s.keys_prev[0x44 >> 5], s.mouse_prev, s.connected_prev, s.kbm_active), (1 << (0x44 & 31), 2, 4, 0));
     }
 }

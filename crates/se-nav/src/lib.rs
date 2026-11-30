@@ -409,7 +409,7 @@ mod tests {
     use super::*;
 
     fn map(rows: &[&str]) -> MapCfg {
-        MapCfg { cell: 1.0, rows: rows.iter().map(|s| s.to_string()).collect(), legend: Default::default() }
+        MapCfg { cell: 1.0, rows: rows.iter().map(|s| s.to_string()).collect(), legend: Default::default(), tuning: Default::default() }
     }
 
     #[test]
@@ -482,7 +482,7 @@ mod tests {
                 .collect();
             rows.push(row);
         }
-        let m = MapCfg { cell: 1.0, rows, legend: Default::default() };
+        let m = MapCfg { cell: 1.0, rows, legend: Default::default(), tuning: Default::default() };
         let n = NavMesh::build(&m).unwrap();
         let free: Vec<(usize, usize)> = m.cells_of('.');
         let mut checked = 0;
