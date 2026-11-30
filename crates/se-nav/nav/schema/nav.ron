@@ -1,0 +1,61 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The nav module (spec 13): a navmesh in asset blobs, agents planning their own paths (A* and
+// string pulling, `nav_plan`), steering (`nav_steer`) and the crowd load of every polygon
+// (`nav_crowd`). Projects pull it in with `Engine(modules: [".../se-nav/nav"])`, list the phases
+// "nav_plan", "nav_steer", "nav_crowd" and move their agents from `NavAgent.desired`.
+Schema(
+    components: {
+        // goal and speed are the game's; `desired` is the output (world units per second)
+        "NavAgent": (fields: [
+            (name: "goal", ty: F32x3),
+            (name: "speed", ty: F32, default: 3.0),
+            (name: "radius", ty: F32, default: 0.3),
+            (name: "weight", ty: F32, default: 1.0),       // load on the polygon it stands in
+            (name: "interval", ty: F32, default: 2.0),     // seconds between replans
+            (name: "replan", ty: F32),                     // timer: plans when <= 0
+            (name: "stuck", ty: F32),                      // seconds with little progress
+            (name: "last", ty: F32x3),
+            (name: "desired", ty: F32x3),
+            (name: "status", ty: U32),                     // 0 moving, 1 no path, 2 arrived
+            (name: "plans", ty: U32),
+            (name: "mesh", ty: U32),                       // NavMesh id
+        ]),
+        // up to 8 waypoints (x, z) of the current corridor; `complete`: the last is the goal
+        "NavPath": (fields: [
+            (name: "n", ty: U32),
+            (name: "i", ty: U32),
+            (name: "complete", ty: U32),
+            (name: "pts", ty: Array(F32, 16)),
+        ]),
+        // one per polygon: the weights of the agents standing in it this frame, its area
+        "NavCrowd": (fields: [ (name: "mass", ty: F32), (name: "area", ty: F32) ]),
+    },
+    commands: {
+        "CrowdMark": (fields: [ (name: "cell", ty: InstanceRef), (name: "weight", ty: F32) ], key: "cell"),
+    },
+    assets: {
+        "NavMesh": (fields: [
+            (name: "polys", ty: U32),       // NavPoly blob
+            (name: "links", ty: U32),       // NavLink blob
+            (name: "cells", ty: U32),       // NavCell blob: w * h
+            (name: "poly_count", ty: U32),
+            (name: "w", ty: U32),
+            (name: "h", ty: U32),
+            (name: "cell", ty: F32),
+            (name: "origin", ty: F32x2),    // world x, z of the grid's corner
+        ]),
+        "NavPoly": (fields: [
+            (name: "rect", ty: F32x4),      // x0, z0, x1, z1 (world)
+            (name: "cost", ty: F32),
+            (name: "first", ty: U32),       // links first .. first + count
+            (name: "count", ty: U32),
+            (name: "crowd", ty: U64),       // its NavCrowd entity (a handle)
+        ]),
+        "NavLink": (fields: [
+            (name: "to", ty: U32),
+            (name: "a", ty: F32x2),         // the shared edge (portal), world x, z
+            (name: "b", ty: F32x2),
+        ]),
+        "NavCell": (fields: [ (name: "poly", ty: U32) ]),   // u32::MAX: blocked
+    },
+)

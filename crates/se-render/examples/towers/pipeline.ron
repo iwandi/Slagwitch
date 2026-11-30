@@ -1,0 +1,8 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// spawn: waves; nav_*: every enemy plans and steers (spec 13); move: velocities, freezing;
+// collide: enemies push each other and out of walls; towers: shots and freezes; resolve: hits,
+// deaths, leaks, tallies; hud: bars and texts; ui: layout; lifetime: the gameplay module.
+Pipeline(
+    phases: ["spawn", "nav_plan", "nav_steer", "nav_crowd", "move", "collide", "towers", "resolve", "hud", "ui", "lifetime"],
+    ambiguity: Error,
+)

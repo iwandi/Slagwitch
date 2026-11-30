@@ -1,0 +1,4 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Schema(components: {
+    "Transform": (fields: [ (name: "pos", ty: F32x3) ]),
+})

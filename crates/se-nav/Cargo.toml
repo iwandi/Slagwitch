@@ -1,0 +1,16 @@
+[package]
+name = "se-nav"
+description = "Slang-Eng navigation (spec 13): navmeshes from grid maps, A* and string pulling per agent in Slang jobs, crowd costs"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+se-fabric = { path = "../se-fabric" }
+se-schema = { path = "../se-schema" }
+
+[dev-dependencies]
+se-slang = { path = "../se-slang" }
+se-exec = { path = "../se-exec" }
+se-game = { path = "../se-game" }

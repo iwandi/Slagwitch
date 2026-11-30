@@ -1,0 +1,6 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The HUD font (spec 11 §5.2): the engine's Orbitron at a heavy weight; a wide distance range for
+// outlines and glow.
+Fonts({
+    "hud": (file: "engine:Orbitron.ttf", charset: [(0x20, 0x7E)], em: 48.0, range: 12.0, axes: {"wght": 800.0}),
+})

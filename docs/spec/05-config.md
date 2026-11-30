@@ -30,6 +30,7 @@ project/
   fonts/*.ron            # Fonts({...})   SDF fonts (spec 11 §5.2)
   icons/*.ron            # Icons({...})   SDF icon sets from SVG path data (spec 11 §5.2)
   ui/*.ron               # Ui(screens: {...}, strings: {...})   UI screens (spec 11 §6.5)
+  maps/*.ron             # Maps({...})    ASCII grid maps (spec 13 §2)
 ```
 
 ## 3. `engine.ron`

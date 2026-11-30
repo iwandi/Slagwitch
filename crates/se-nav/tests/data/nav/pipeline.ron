@@ -1,0 +1,2 @@
+#![enable(implicit_some, unwrap_newtypes)]
+Pipeline(phases: ["nav_plan", "nav_steer", "nav_crowd", "move"], ambiguity: Error)

@@ -7,6 +7,7 @@
 pub mod config;
 pub mod gameplay;
 mod migrate;
+pub mod nav;
 pub mod ui;
 pub use migrate::{Migration, plan_migration};
 
@@ -111,6 +112,8 @@ pub struct Project {
     pub icons: Vec<Def<ui::IconSetCfg>>,
     pub screens: Vec<Def<ui::Widget>>,
     pub strings: Vec<Def<String>>,
+    /// Navigation maps (spec 13 §2).
+    pub maps: Vec<Def<nav::MapCfg>>,
 }
 
 fn ron_files(dir: &Path) -> Vec<PathBuf> {
@@ -371,6 +374,12 @@ pub fn load_project(dir: &Path) -> Result<Project, Vec<Diagnostic>> {
                     });
                     merge(&mut p.fonts, "font", items, Some(&f), &mut errs)
                 }
+                Err(e) => errs.push(e),
+            }
+        }
+        for f in ron_files(&root.join("maps")) {
+            match parse_file::<nav::MapsFile>(&f) {
+                Ok(x) => merge(&mut p.maps, "map", x.0, Some(&f), &mut errs),
                 Err(e) => errs.push(e),
             }
         }

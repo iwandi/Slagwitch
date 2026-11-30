@@ -105,6 +105,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "se-nav"
+version = "0.1.0"
+dependencies = [
+ "se-exec",
+ "se-fabric",
+ "se-game",
+ "se-schema",
+ "se-slang",
+]
+
+[[package]]
 name = "se-physics"
 version = "0.1.0"
 dependencies = [
@@ -124,6 +135,7 @@ dependencies = [
  "se-fabric",
  "se-game",
  "se-input",
+ "se-nav",
  "se-schema",
  "se-slang",
  "se-ui",

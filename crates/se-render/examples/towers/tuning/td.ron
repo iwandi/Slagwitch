@@ -1,0 +1,19 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// Balancing of the tower defense; "level" is filled in by the host from the map.
+Tuning({
+    "level": (values: {
+        "spawn0": (0.0, 0.0, 0.0), "spawn1": (0.0, 0.0, 0.0), "spawn2": (0.0, 0.0, 0.0), "spawn3": (0.0, 0.0, 0.0),
+        "spawns": 1, "exit": (0.0, 0.0, 0.0), "mesh": 0, "max_agents": 1500, "interval": 2.0,
+    }),
+    "waves": (values: { "length": 20.0, "rate": 6.0, "rate_growth": 4.0, "rate_max": 120.0 }),
+    "enemy": (rows: {
+        "brute":  { "speed": 1.8, "hp": 12, "radius": 0.45, "color": (0.9, 0.35, 0.3, 1.0) },
+        "runner": { "speed": 4.2, "hp": 3, "radius": 0.28, "color": (1.0, 0.75, 0.2, 1.0) },
+        "swarm":  { "speed": 3.2, "hp": 1, "radius": 0.2, "color": (0.75, 0.4, 1.0, 1.0) },
+    }),
+    // range, shots per second, damage, freeze seconds
+    "tower": (rows: {
+        "freeze": { "range": 5.0, "rate": 0.6, "damage": 0, "freeze": 3.0, "color": (0.55, 0.85, 1.0, 1.0) },
+        "gun":    { "range": 6.0, "rate": 3.0, "damage": 1, "freeze": 0.0, "color": (1.0, 0.6, 0.25, 1.0) },
+    }),
+})

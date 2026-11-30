@@ -1,0 +1,5 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The nav module's crowd entities: one per navmesh polygon (spec 13 §3).
+Patterns({
+    "nav_crowd": (components: ["NavCrowd"]),
+})
