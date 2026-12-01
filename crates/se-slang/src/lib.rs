@@ -16,6 +16,7 @@ pub mod discover;
 mod ffi;
 pub mod gpu;
 mod json;
+pub mod kernel;
 
 pub use compile::{EntryLayout, ParamLayout};
 pub use discover::{Access, JobDecl, ParamKind, Variant};

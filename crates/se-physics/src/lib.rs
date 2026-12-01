@@ -1,6 +1,7 @@
 //! Slang-Eng physics (spec 08). The simulation is engine content: the `physics/` module (schema,
-//! contact pattern, Slang jobs) that projects add with `modules: [...]` in `engine.ron`. This
-//! crate locates it and sets up bodies (mass properties, colliders) from the host.
+//! contact pattern, Slang jobs and kernels) that projects add with `modules: [...]` in
+//! `engine.ron`. This crate locates it and writes bodies' shapes from the host; the `body_setup`
+//! jobs derive radii and mass properties, the kernel `hull_build` builds hulls (spec 15 C2).
 use se_fabric::{Fabric, FieldRef};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,11 @@ pub fn module_dir() -> PathBuf {
 /// jobs). Projects on the app shell get them from `module.ron`.
 pub fn job_files() -> Vec<PathBuf> {
     ["jobs/setup.slang", "jobs/physics.slang"].iter().map(|f| module_dir().join(f)).collect()
+}
+
+/// The physics module's kernel files (`hull_build`).
+pub fn kernel_files() -> Vec<PathBuf> {
+    vec![module_dir().join("jobs/hull.slang")]
 }
 
 /// Sets the physics world (`PhysicsWorld`, spec 14 S3): gravity, the largest bounding radius of
@@ -78,45 +84,13 @@ impl Shape {
             Shape::Hull(_) => 3,
         }
     }
+    /// The `Collider.extent` encoding of the shape.
     fn extent(&self) -> [f32; 3] {
         match *self {
             Shape::Sphere(r) => [r, r, r],
             Shape::Box(h) => h,
             Shape::Capsule { radius, half_height } => [radius, half_height, 0.0],
-            Shape::Hull(ref h) => h.extent(),
-        }
-    }
-    /// Bounding sphere radius (broadphase).
-    pub fn radius(&self) -> f32 {
-        match *self {
-            Shape::Sphere(r) => r,
-            Shape::Box(h) => (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(),
-            Shape::Capsule { radius, half_height } => radius + half_height,
-            Shape::Hull(ref h) => h.radius(),
-        }
-    }
-    /// Mass and principal moments of inertia at `density`.
-    pub fn mass_properties(&self, density: f32) -> (f32, [f32; 3]) {
-        match *self {
-            Shape::Sphere(r) => {
-                let m = density * 4.0 / 3.0 * std::f32::consts::PI * r * r * r;
-                let i = 0.4 * m * r * r;
-                (m, [i; 3])
-            }
-            Shape::Box([x, y, z]) => {
-                let m = density * 8.0 * x * y * z;
-                (m, [m / 3.0 * (y * y + z * z), m / 3.0 * (x * x + z * z), m / 3.0 * (x * x + y * y)])
-            }
-            Shape::Capsule { radius: r, half_height: h } => {
-                // cylinder of length 2h plus two hemispheres (a sphere), axis y
-                let pi = std::f32::consts::PI;
-                let (l, mc) = (2.0 * h, density * pi * r * r * 2.0 * h);
-                let ms = density * 4.0 / 3.0 * pi * r * r * r;
-                let iy = mc * r * r / 2.0 + ms * 0.4 * r * r;
-                let ix = mc * (l * l / 12.0 + r * r / 4.0) + ms * (0.4 * r * r + l * l / 4.0 + 3.0 * l * r / 8.0);
-                (mc + ms, [ix, iy, ix])
-            }
-            Shape::Hull(ref h) => (density * h.volume, h.inertia.map(|i| density * i)),
+            Shape::Hull(ref h) => h.extent,
         }
     }
 }
@@ -186,7 +160,8 @@ pub struct Fields {
     restitution: FieldRef,
     group: FieldRef,
     density: FieldRef,
-    hull: Option<(u32, FieldRef, FieldRef, FieldRef)>,
+    /// `Hull`: the component, count, inner, points, volume, inertia.
+    hull: Option<(u32, [FieldRef; 5])>,
     kinematic: Option<u32>,
     inv_mass: Option<FieldRef>,
     inv_inertia: Option<FieldRef>,
@@ -208,7 +183,10 @@ impl Fields {
             restitution: r("Collider.restitution"),
             group: r("Collider.group"),
             density: r("Collider.density"),
-            hull: f.schema().find_component("Hull").map(|c| (c, r("Hull.count"), r("Hull.inner"), r("Hull.points"))),
+            hull: f
+                .schema()
+                .find_component("Hull")
+                .map(|c| (c, [r("Hull.count"), r("Hull.inner"), r("Hull.points"), r("Hull.volume"), r("Hull.inertia")])),
             inv_mass: f.field("Mass.inv_mass"),
             inv_inertia: f.field("Mass.inv_inertia"),
             inv_inertia_world: f.field("Mass.inv_inertia_world"),
@@ -218,21 +196,21 @@ impl Fields {
         }
     }
 
-    /// Writes transform and collider (shape, extent, density). The bounding radius and the mass
-    /// properties follow in the physics module's `body_setup` jobs (spec 14 S3); hulls and
-    /// kinematic bodies are set up here.
+    /// Writes transform and collider (shape, extent, density) and a hull's `hull_build` results.
+    /// The bounding radius and the mass properties follow in the physics module's `body_setup`
+    /// jobs (spec 14 S3, spec 15 C2); kinematic bodies get zero inverse mass here.
     pub fn write(&self, f: &mut Fabric, id: u32, d: &BodyDef) {
         f.write(id, self.pos, d.pos);
         f.write(id, self.rot, d.rot);
         f.write(id, self.shape, d.shape.code());
         f.write(id, self.extent, d.shape.extent());
-        f.write(id, self.radius, if matches!(d.shape, Shape::Hull(_)) { d.shape.radius() } else { 0.0 });
+        f.write(id, self.radius, if let Shape::Hull(h) = &d.shape { h.radius } else { 0.0 });
         f.write(id, self.density, d.density);
         f.write(id, self.friction, d.friction);
         f.write(id, self.restitution, d.restitution);
         f.write(id, self.group, d.group);
         if let Shape::Hull(h) = &d.shape {
-            let (c, count, inner, points) = self.hull.expect("hull bodies need the physics module's Hull component");
+            let (c, [count, inner, points, volume, inertia]) = self.hull.expect("hull bodies need the physics module's Hull component");
             if !f.has(id, c) {
                 f.add_component(f.handle(id), c).expect("Hull must be an optional component of the body's pattern");
             }
@@ -241,6 +219,8 @@ impl Fields {
             f.write(id, count, h.points.len() as u32);
             f.write(id, inner, h.inner);
             f.write(id, points, h.id);
+            f.write(id, volume, h.volume);
+            f.write(id, inertia, h.inertia);
         }
         if d.kinematic {
             // zero inverse mass and inertia: moved by its velocity, never pushed (spec 09 §5)
@@ -256,25 +236,6 @@ impl Fields {
             let state: [f32; 16] = [v[0], v[1], v[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
             f.write(id, self.body.unwrap(), state);
         } else if self.mass.is_some_and(|m| f.has(id, m)) && d.density > 0.0 {
-            let v = d.velocity;
-            let state: [f32; 16] = [v[0], v[1], v[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-            f.write(id, self.body.unwrap(), state);
-            if !matches!(d.shape, Shape::Hull(_)) {
-                return;
-            }
-            let (m, i) = d.shape.mass_properties(d.density);
-            let ii = i.map(|x| 1.0 / x);
-            f.write(id, self.inv_mass.unwrap(), 1.0 / m);
-            f.write(id, self.inv_inertia.unwrap(), ii);
-            // world inverse inertia R diag(ii) R^T, rows
-            let c = [qrot(d.rot, [1.0, 0.0, 0.0]), qrot(d.rot, [0.0, 1.0, 0.0]), qrot(d.rot, [0.0, 0.0, 1.0])];
-            let mut w = [0.0f32; 9];
-            for r in 0..3 {
-                for k in 0..3 {
-                    w[r * 3 + k] = ii[0] * c[0][r] * c[0][k] + ii[1] * c[1][r] * c[1][k] + ii[2] * c[2][r] * c[2][k];
-                }
-            }
-            f.write(id, self.inv_inertia_world.unwrap(), w);
             let v = d.velocity;
             let state: [f32; 16] = [v[0], v[1], v[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
             f.write(id, self.body.unwrap(), state);

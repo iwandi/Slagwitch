@@ -238,7 +238,7 @@ The no-heap rule (P2) applies to the per-frame path: recording, uploads and subm
 | ~~Q14~~ | Windowing: raw Win32 or a windowing crate (`winit`)? | **Decided (R0): raw Win32**, ~150 lines, no crate | R0 |
 | ~~Q15~~ | Primary draw path: indirect draws or mesh shaders? | **Decided (D13): mesh shaders + meshlets**; advanced strategies later (§6.4) | 2026-11-28 |
 | **Q16** | Double-buffered mirror for all mirrored columns, or only for those written every frame? | All mirrored columns (simple) | R1 / R2 measurements M8a: all mirrored columns, two copies (one per frame in flight) |
-| **Q17** | Meshlet builder: own Rust implementation, or meshoptimizer (C++, built from source like Slang/LLVM)? | meshoptimizer from source for the importer, behind a small interface | Before R2 (R2 can use procedural meshlets) M8a: own greedy builder for procedural meshes (`se-render/src/mesh.rs`); meshoptimizer still planned for imported assets |
+| **Q17** | Meshlet builder: own Rust implementation, or meshoptimizer (C++, built from source like Slang/LLVM)? | meshoptimizer from source for the importer, behind a small interface | Before R2 (R2 can use procedural meshlets) M8a: own greedy builder for procedural meshes (`se-render/src/mesh.rs`); meshoptimizer still planned for imported assets. Spec 15 C3: the builder is the Slang kernel `meshlet_build` (`render/kernels/mesh.slang`) |
 
 ## 11. Implemented in M8a
 

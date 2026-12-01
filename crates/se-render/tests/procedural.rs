@@ -109,8 +109,14 @@ fn procedural_shapes_match_their_meshes() {
         ),
     ];
     let named: Vec<(String, MeshGen)> = cases.iter().map(|c| (c.0.to_string(), c.4.clone())).collect();
-    let mesh_ids: Vec<u32> = build_meshes(rt.fabric_mut(), &named, None).unwrap().into_iter().map(|(_, id)| id).collect();
-    assert!(cases.iter().all(|c| !generate(&c.4, None).unwrap().indices.is_empty()));
+    let ko = se_slang::kernel::KernelOptions {
+        out_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("se-render/proc-kernels"),
+        files: se_render::kernel_files(),
+        cpu_features: host_cpu_features(),
+    };
+    let mut k = se_slang::kernel::build_kernels(&rt.fabric().schema(), &ko).unwrap_or_else(|e| panic!("{e}"));
+    let mesh_ids: Vec<u32> = build_meshes(rt.fabric_mut(), &mut k, &named, None).unwrap().into_iter().map(|(_, id)| id).collect();
+    assert!(cases.iter().all(|c| !generate(&mut k, &c.4, None).unwrap().indices.is_empty()));
     let color = [0.9, 0.5, 0.2, 1.0];
     let proc_id = spawn(&mut rt, "shape", color, [0.0; 3]);
     let mesh_id = spawn(&mut rt, "mesh", color, [0.0, 0.0, 100.0]);

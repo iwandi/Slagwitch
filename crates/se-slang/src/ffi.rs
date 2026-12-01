@@ -203,8 +203,12 @@ impl FuncRef {
         (0..n).map(|i| VarRef(unsafe { spReflectionFunction_GetParameter(self.0, i) })).collect()
     }
     pub fn returns_void(&self) -> bool {
+        self.result_text() == "void"
+    }
+    /// Slang spelling of the result type (`void` when reflection has none).
+    pub fn result_text(&self) -> String {
         let t = unsafe { spReflectionFunction_GetResultType(self.0) };
-        t.is_null() || TypeRef(t).text() == "void"
+        if t.is_null() { "void".into() } else { TypeRef(t).text() }
     }
 }
 

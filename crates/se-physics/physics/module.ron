@@ -5,6 +5,7 @@ Module(
     name: "physics",
     requires: ["core"],
     jobs: ["jobs/setup.slang", "jobs/physics.slang"],
+    kernels: ["jobs/hull.slang"],
     phases: [
         (name: "body_setup", place: First),
         (name: "broad", place: After("body_setup"), clock: "world"),

@@ -37,7 +37,7 @@ Meshes({
 ```
 
 - Generators: `Box`, `RoundedBox`, `Sphere` (with LODs), `Capsule`, `Plane`, `Extrude` (a polygon or a parametric `Star` / `Polygon(sides)` / `Circle(segments)`), `Lathe` (a profile revolved), `Ribbon` (a polyline swept with a width), `Text3D` (glyph outlines from FreeType, triangulated, extruded). Flat or smooth normals per generator.
-- Concave outlines are triangulated (ear clipping with holes, for glyphs); the meshlet builder (07 §7) runs as for imported meshes.
+- Concave outlines are triangulated (ear clipping with holes, for glyphs); the meshlet builder (07 §7) runs as for imported meshes. Since spec 15 C3 (2026-12-01) every generator, the triangulation and the meshlet builder are the render module's Slang kernels (`render/kernels/mesh.slang`); `se-render` maps `meshes/*.ron` onto kernel calls.
 - Every entry becomes a mesh asset named `mesh.<name>`, so templates use `"asset:mesh.ship"` and the host stores no meshes. Geowars' `extrude` and `meshes()` move to `meshes/game.ron`.
 
 ### 3.2 Run time

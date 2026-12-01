@@ -4,6 +4,7 @@ Module(
     name: "nav",
     requires: ["core"],
     jobs: ["jobs/nav.slang"],
+    kernels: ["jobs/nav_kernels.slang"],
     phases: [
         (name: "nav_plan", place: First),
         (name: "nav_steer", place: After("nav_plan")),

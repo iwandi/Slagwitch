@@ -9,8 +9,8 @@ license.workspace = true
 [dependencies]
 se-fabric = { path = "../se-fabric" }
 se-render = { path = "../se-render" }
+se-slang = { path = "../se-slang" }
 
 [dev-dependencies]
 se-schema = { path = "../se-schema" }
-se-slang = { path = "../se-slang" }
 se-exec = { path = "../se-exec" }

@@ -10,3 +10,6 @@ license.workspace = true
 
 [dependencies]
 se-fabric = { path = "../se-fabric" }
+
+[dev-dependencies]
+se-schema = { path = "../se-schema" }

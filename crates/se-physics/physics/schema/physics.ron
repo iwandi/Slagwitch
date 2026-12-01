@@ -48,12 +48,15 @@ Schema(
         // Convex hull (P3e, Collider.shape 3): its points in the body frame (center of mass,
         // principal axes) are a `HullPoint` asset blob (A0) shared by every body of that shape, at
         // most 64; `inner` is the radius of the largest sphere at the center inside it (CCD core).
-        // Optional on body patterns; Collider.extent holds the largest |coordinate| per axis.
+        // Optional on body patterns; Collider.extent holds the largest |coordinate| per axis. All of
+        // it comes from the kernel `hull_build` (spec 15 C2); `hull_mass_setup` derives Mass.
         "Hull": (
             fields: [
                 (name: "count", ty: U32),
                 (name: "inner", ty: F32),
                 (name: "points", ty: U32),                 // HullPoint asset id
+                (name: "volume", ty: F32),                 // per unit density
+                (name: "inertia", ty: F32x3),              // principal moments per unit density
             ],
         ),
         // Tag of kinematic bodies (spec 09 §5): Body and Mass with zero inverse mass and inertia; they

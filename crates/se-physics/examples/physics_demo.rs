@@ -13,8 +13,9 @@ use se_app::se_game::Game;
 use se_app::{App, LoadCtx, ModuleHost, Options};
 use se_physics::{BodyDef, Fields, Hull, Shape, spawn_joints, vehicle};
 use se_render::Mesh;
+use se_slang::kernel::KernelLib;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 fn hash(i: u32) -> f32 {
     let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
@@ -24,30 +25,26 @@ fn hash(i: u32) -> f32 {
     (x & 0xFFFFFF) as f32 / 16_777_216.0
 }
 
-/// Rock hulls (P3e): each has its own mesh, from 5 on.
-static ROCKS: OnceLock<Vec<Arc<Hull>>> = OnceLock::new();
-
-fn rocks() -> &'static [Arc<Hull>] {
-    ROCKS.get_or_init(|| {
-        (0..6u32)
-            .map(|k| {
-                // 14 points on a squashed, jittered sphere
-                let pts: Vec<[f32; 3]> = (0..14u32)
-                    .map(|i| {
-                        let (u, v) = (hash(k * 97 + i * 2), hash(k * 97 + i * 2 + 1));
-                        let (z, a) = (2.0 * u - 1.0, v * std::f32::consts::TAU);
-                        let r = (1.0 - z * z).sqrt();
-                        let s = 0.35 + 0.15 * hash(k * 31 + i + 500);
-                        [s * r * a.cos() * 1.3, s * z * 0.8, s * r * a.sin()]
-                    })
-                    .collect();
-                Arc::new(Hull::new(&pts).expect("rock hull"))
-            })
-            .collect()
-    })
+/// Rock hulls (P3e, the kernel `hull_build`): each has its own mesh, from 5 on.
+fn rocks(k: &mut KernelLib) -> Result<Vec<Arc<Hull>>, String> {
+    (0..6u32)
+        .map(|r| {
+            // 14 points on a squashed, jittered sphere
+            let pts: Vec<[f32; 3]> = (0..14u32)
+                .map(|i| {
+                    let (u, v) = (hash(r * 97 + i * 2), hash(r * 97 + i * 2 + 1));
+                    let (z, a) = (2.0 * u - 1.0, v * std::f32::consts::TAU);
+                    let rr = (1.0 - z * z).sqrt();
+                    let s = 0.35 + 0.15 * hash(r * 31 + i + 500);
+                    [s * rr * a.cos() * 1.3, s * z * 0.8, s * rr * a.sin()]
+                })
+                .collect();
+            Ok(Arc::new(Hull::new(k, &pts).map_err(|e| format!("rock hull: {e}"))?))
+        })
+        .collect()
 }
 
-fn spawn(f: &mut Fabric, pattern: &str, defs: &[BodyDef], color: impl Fn(usize) -> [f32; 4]) -> Vec<u32> {
+fn spawn(f: &mut Fabric, pattern: &str, defs: &[BodyDef], rocks: &[Arc<Hull>], color: impl Fn(usize) -> [f32; 4]) -> Vec<u32> {
     let p = f.schema().find_pattern(pattern).unwrap();
     let mut ids = Vec::new();
     f.spawn(p, defs.len() as u32, |r| ids.extend(r)).unwrap();
@@ -61,7 +58,7 @@ fn spawn(f: &mut Fabric, pattern: &str, defs: &[BodyDef], color: impl Fn(usize) 
             Shape::Box(h) => (0u32, h.map(|x| 2.0 * x)),
             // capsule meshes of the bodies' sizes: 2 for the rain, 3 for vehicle wheels
             Shape::Capsule { radius, .. } => (if radius == 0.25 { 2u32 } else { 3 }, [1.0; 3]),
-            Shape::Hull(ref h) => (5 + rocks().iter().position(|r| Arc::ptr_eq(r, h)).expect("a demo rock") as u32, [1.0; 3]),
+            Shape::Hull(ref h) => (5 + rocks.iter().position(|r| Arc::ptr_eq(r, h)).expect("a demo rock") as u32, [1.0; 3]),
         };
         f.write(id, mesh, m);
         f.write(id, scale, s);
@@ -82,10 +79,12 @@ impl ModuleHost for Scene {
         let (spheres, capsules, ragdolls, cars, walkers, rock_count) =
             (var("spheres", 10_000), var("capsules", 1000), var("ragdolls", 40), var("cars", 6), var("walkers", 16), var("rocks", 300));
         self.bullet_time = cx.vars.get("bullet_time").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let rocks = rocks(cx.kernels)?;
+        let kernels: &mut KernelLib = cx.kernels;
         let f: &mut Fabric = cx.fabric;
         // ---- scene ------------------------------------------------------------------------------------
         let grey = |_| [0.35f32, 0.37, 0.4, 1.0];
-        spawn(f, "static", &[BodyDef::new([0.0, -0.5, 0.0], Shape::Box([60.0, 0.5, 60.0]))], grey);
+        spawn(f, "static", &[BodyDef::new([0.0, -0.5, 0.0], Shape::Box([60.0, 0.5, 60.0]))], &rocks, grey);
         let (cx, half) = (14.0f32, 8.0f32); // the sphere container, beside the pyramid
         let walls = [
             BodyDef::new([cx + half + 0.25, 3.0, 0.0], Shape::Box([0.25, 3.0, half + 0.5])),
@@ -93,7 +92,7 @@ impl ModuleHost for Scene {
             BodyDef::new([cx, 3.0, half + 0.25], Shape::Box([half + 0.5, 3.0, 0.25])),
             BodyDef::new([cx, 3.0, -half - 0.25], Shape::Box([half + 0.5, 3.0, 0.25])),
         ];
-        spawn(f, "static", &walls, |_| [0.3, 0.32, 0.36, 1.0]);
+        spawn(f, "static", &walls, &rocks, |_| [0.3, 0.32, 0.36, 1.0]);
         let mut boxes = Vec::new();
         let rows = 20u32;
         for r in 0..rows {
@@ -102,7 +101,7 @@ impl ModuleHost for Scene {
                 boxes.push(BodyDef::new([x, 0.5 + r as f32, 0.0], Shape::Box([0.5, 0.5, 0.5])));
             }
         }
-        spawn(f, "dynamic", &boxes, |k| [0.85, 0.55 + 0.3 * hash(k as u32), 0.25, 1.0]);
+        spawn(f, "dynamic", &boxes, &rocks, |k| [0.85, 0.55 + 0.3 * hash(k as u32), 0.25, 1.0]);
         let side = ((spheres as f32).cbrt().ceil() as u32).max(1);
         let r = 0.25f32;
         let spacing = (2.0 * half - 1.0) / side as f32;
@@ -116,7 +115,7 @@ impl ModuleHost for Scene {
                 )
             })
             .collect();
-        spawn(f, "dynamic", &balls, |k| [0.2 + 0.6 * hash(k as u32 * 3), 0.4 + 0.5 * hash(k as u32 * 3 + 1), 0.9, 1.0]);
+        spawn(f, "dynamic", &balls, &rocks, |k| [0.2 + 0.6 * hash(k as u32 * 3), 0.4 + 0.5 * hash(k as u32 * 3 + 1), 0.9, 1.0]);
         // the ragdolls are prefabs (templates/ragdoll.ron), spawned at install
         self.ragdolls = ragdolls;
         let mut joints = Vec::new();
@@ -124,7 +123,7 @@ impl ModuleHost for Scene {
         for k in 0..cars {
             let v = vehicle([-40.0 + 16.0 * k as f32, 0.0, -30.0], hash(k * 17) * std::f32::consts::TAU);
             let tint = [0.9 * hash(k * 11), 0.5 + 0.4 * hash(k * 11 + 1), 0.9, 1.0];
-            let ids = spawn(f, "dynamic", &v.bodies, |b| if b == 0 { tint } else { [0.12, 0.12, 0.14, 1.0] });
+            let ids = spawn(f, "dynamic", &v.bodies, &rocks, |b| if b == 0 { tint } else { [0.12, 0.12, 0.14, 1.0] });
             for &(a, b, mut j) in &v.joints {
                 j.motor_speed = 6.0 / v.wheel_radius;
                 j.steer_angle = 0.3;
@@ -152,7 +151,7 @@ impl ModuleHost for Scene {
         // rocks (convex hulls, P3e) tumble onto a heap beside the pyramid
         let heap: Vec<BodyDef> = (0..rock_count)
             .map(|k| {
-                let shape = rocks()[k as usize % rocks().len()].clone();
+                let shape = rocks[k as usize % rocks.len()].clone();
                 let a = hash(k * 7 + 3) * std::f32::consts::TAU;
                 let q = [0.0, (0.5 * a).sin(), 0.0, (0.5 * a).cos()];
                 let at = [-22.0 + (hash(k * 7) - 0.5) * 6.0, 4.0 + 0.6 * k as f32 / 4.0, 16.0 + (hash(k * 7 + 1) - 0.5) * 6.0];
@@ -160,7 +159,7 @@ impl ModuleHost for Scene {
                 BodyDef { rot, ..BodyDef::new(pos, Shape::Hull(shape)) }
             })
             .collect();
-        spawn(f, "dynamic", &heap, |k| {
+        spawn(f, "dynamic", &heap, &rocks, |k| {
             let g = 0.45 + 0.25 * hash(k as u32 * 5);
             [g, g * 0.92, g * 0.85, 1.0]
         });
@@ -178,19 +177,22 @@ impl ModuleHost for Scene {
                 BodyDef { rot: q, ..BodyDef::new(p, Shape::Capsule { radius: 0.25, half_height: 0.5 }) }
             })
             .collect();
-        spawn(f, "dynamic", &caps, |k| [0.95, 0.4 + 0.4 * hash(k as u32 * 7), 0.3, 1.0]);
+        spawn(f, "dynamic", &caps, &rocks, |k| [0.95, 0.4 + 0.4 * hash(k as u32 * 7), 0.3, 1.0]);
         println!("{} boxes, {spheres} spheres, {ragdolls} ragdolls, {cars} cars ({} joints)", boxes.len(), joints.len());
 
         // the mesh table (Mesh assets 0.., spec 07 §7): cube, sphere, the capsules, the rocks
+        let k = kernels;
         let mut meshes = vec![
-            Mesh::cube(),
-            Mesh::sphere_lods(24, 16, 3),
-            Mesh::capsule(0.25, 0.5, 16, 12),
-            Mesh::capsule(0.35, 0.12, 24, 12),
-            Mesh::capsule(0.3, 0.6, 16, 12),
+            Mesh::cube(k)?,
+            Mesh::sphere_lods(k, 24, 16, 3)?,
+            Mesh::capsule(k, 0.25, 0.5, 16, 12)?,
+            Mesh::capsule(k, 0.35, 0.12, 24, 12)?,
+            Mesh::capsule(k, 0.3, 0.6, 16, 12)?,
         ];
-        meshes.extend(rocks().iter().map(|h| Mesh::convex(&h.points, &h.triangles)));
-        se_render::store_meshes(f, &meshes, &[])?;
+        for h in &rocks {
+            meshes.push(Mesh::convex(k, &h.points, &h.triangles)?);
+        }
+        se_render::store_meshes(f, k, &meshes, &[])?;
         Ok(())
     }
 

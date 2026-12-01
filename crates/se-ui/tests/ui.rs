@@ -253,7 +253,13 @@ fn text_meshes() {
     use se_schema::ui::{MeshGen, TextAlign};
     let a = app("text3d");
     let g = MeshGen::Text3D { font: "main".into(), text: "HI".into(), size: 2.0, depth: 0.3, align: TextAlign::Center };
-    let m = generate(&g, Some(&a.ui)).unwrap();
+    let opts = se_slang::kernel::KernelOptions {
+        out_dir: out_dir("text3d").join("kernels"),
+        files: se_render::kernel_files(),
+        cpu_features: host_cpu_features(),
+    };
+    let mut k = se_slang::kernel::build_kernels(&a.rt.fabric().schema(), &opts).unwrap_or_else(|e| panic!("{e}"));
+    let m = generate(&mut k, &g, Some(&a.ui)).unwrap();
     assert!(m.indices.len() > 30);
     let xs = m.vertices.iter().map(|v| v.pos[0]);
     let (lo, hi) = (xs.clone().fold(f32::MAX, f32::min), xs.fold(f32::MIN, f32::max));
@@ -263,7 +269,11 @@ fn text_meshes() {
     // front faces look along +Z
     assert!(m.vertices.iter().any(|v| v.normal == [0.0, 0.0, 1.0]));
     assert!(
-        generate(&MeshGen::Text3D { font: "none".into(), text: "x".into(), size: 1.0, depth: 0.1, align: TextAlign::Left }, Some(&a.ui))
-            .is_err()
+        generate(
+            &mut k,
+            &MeshGen::Text3D { font: "none".into(), text: "x".into(), size: 1.0, depth: 0.1, align: TextAlign::Left },
+            Some(&a.ui)
+        )
+        .is_err()
     );
 }

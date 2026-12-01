@@ -9,15 +9,17 @@ use se_render::{Camera, Culling, Mesh, RenderConfig, Renderer, Target, validatio
 const W: u32 = 160;
 const H: u32 = 120;
 
-fn meshes() -> Vec<Mesh> {
-    vec![Mesh::cube(), Mesh::sphere_lods(24, 16, 3), Mesh::plane(8)]
+fn meshes(k: &mut se_slang::kernel::KernelLib) -> Vec<Mesh> {
+    vec![Mesh::cube(k).unwrap(), Mesh::sphere_lods(k, 24, 16, 3).unwrap(), Mesh::plane(k, 8).unwrap()]
 }
 
 /// The renderer over `rt`'s fabric; stores the test meshes (ids 0, 1, 2) in it the first time.
 fn renderer(rt: &mut Runtime, test: &str) -> Option<Renderer> {
     let cfg = RenderConfig { validation: true, out_dir: out_dir(test), vsync: true };
     if se_render::assets::mesh_count(rt.fabric()) == 0 {
-        se_render::store_meshes(rt.fabric_mut(), &meshes(), &[]).unwrap();
+        let mut k = kernels().lock().unwrap();
+        let m = meshes(&mut k);
+        se_render::store_meshes(rt.fabric_mut(), &mut k, &m, &[]).unwrap();
     }
     match Renderer::new(Target::Offscreen { width: W, height: H }, rt.fabric(), &cfg) {
         Ok(mut r) => {
@@ -181,7 +183,8 @@ fn a_regenerated_mesh_draws_next_frame() {
     let mut rt = runtime("gpu_regen", 1);
     let Some(mut r) = renderer(&mut rt, "gpu_regen") else { return };
     // a small box from a generator, in front of the camera
-    let named = build_meshes(rt.fabric_mut(), &[("box".into(), MeshGen::Box { size: (0.4, 0.4, 0.4) })], None).unwrap();
+    let mut k = kernels().lock().unwrap();
+    let named = build_meshes(rt.fabric_mut(), &mut k, &[("box".into(), MeshGen::Box { size: (0.4, 0.4, 0.4) })], None).unwrap();
     assert_eq!(named[0].0, "mesh.box");
     let mesh_id = named[0].1;
     let f = rt.fabric_mut();
@@ -199,7 +202,7 @@ fn a_regenerated_mesh_draws_next_frame() {
     let green = |img: &[u8]| (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| px(img, x, y)[1] > 100).count();
     rt.run_frame(1.0 / 60.0).unwrap();
     let small = green(&r.render_capture(&mut rt, &cam).unwrap());
-    regenerate(&mut rt, mesh_id, &MeshGen::RoundedBox { size: (1.2, 1.2, 1.2), radius: 0.2, segments: 3 }, None).unwrap();
+    regenerate(&mut rt, &mut k, mesh_id, &MeshGen::RoundedBox { size: (1.2, 1.2, 1.2), radius: 0.2, segments: 3 }, None).unwrap();
     rt.run_frame(1.0 / 60.0).unwrap();
     let big = green(&r.render_capture(&mut rt, &cam).unwrap());
     assert!(small > 50 && big > 4 * small, "the regenerated mesh is drawn: {small} -> {big} pixels");

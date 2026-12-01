@@ -22,6 +22,9 @@ pub struct ModuleCfg {
     /// Slang library files every job of the project may import (spec 14 §5).
     #[serde(default)]
     pub prelude: Vec<String>,
+    /// Slang kernel files (spec 15 §2): `[Kernel]` functions, built as their own library.
+    #[serde(default)]
+    pub kernels: Vec<String>,
     /// Switchable variants: `engine.ron` `options: ["<module>.<option>"]`.
     #[serde(default)]
     pub options: BTreeMap<String, ModuleOption>,

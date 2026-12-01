@@ -1,23 +1,19 @@
-//! Spec 13 N1/N2 exit tests: the nav module's jobs plan the same paths as the Rust reference for
-//! 1 000 agents, agents walk their paths to the goal, and loaded polygons send replans around.
+//! Spec 13 N1/N2 exit tests: the nav module's jobs plan the same paths as host queries (the
+//! kernel `nav_find_path`, spec 15 C1) for 1 000 agents, agents walk their paths to the goal, and
+//! loaded polygons send replans around.
+mod common;
+use common::{data, locate, out_dir};
 use se_exec::Executor;
 use se_exec::plan::SolveOptions;
 use se_exec::runtime::{Runtime, RuntimeConfig};
 use se_fabric::{Fabric, FieldRef};
 use se_nav::NavMesh;
+use se_slang::kernel::KernelLib;
 use se_slang::{BuildOptions, build_jobs, host_cpu_features};
-use std::path::{Path, PathBuf};
-
-fn data() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/nav")
-}
-
-fn out_dir(test: &str) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("se-nav").join(test)
-}
 
 struct World {
     rt: Runtime,
+    kernels: KernelLib,
     mesh: NavMesh,
     map: se_schema::nav::MapCfg,
     agents: Vec<u32>,
@@ -30,12 +26,9 @@ fn field(rt: &Runtime, p: &str) -> FieldRef {
 
 /// `n` agents on spread walkable cells, all heading for the exit.
 fn world(test: &str, n: usize) -> World {
-    let project = se_schema::load_project(&data()).unwrap_or_else(|e| panic!("{}", se_schema::report(&e)));
-    let c = se_schema::load_and_compile(&data()).unwrap_or_else(|e| panic!("{}", se_schema::report(&e)));
-    let mut f = Fabric::create(c.arena, &c.schema).unwrap();
+    let (project, mut f, mut kernels) = common::setup(test);
     let map = project.maps[0].def.clone();
-    let mesh = NavMesh::build(&map).unwrap();
-    let installed = se_nav::install(&mut f, &mesh).unwrap();
+    let (mesh, installed) = se_nav::build_and_install(&mut kernels, &mut f, &map).unwrap();
     let mesh_id = installed.mesh;
     let pat = f.schema().find_pattern("agent").unwrap();
     let mut agents = Vec::new();
@@ -61,7 +54,7 @@ fn world(test: &str, n: usize) -> World {
         .unwrap_or_else(|e| panic!("{e}"));
     let solve = SolveOptions { phases: project.pipeline.phases.clone(), ..Default::default() };
     let rt = Runtime::new(f, Executor::load(m).unwrap(), &solve, RuntimeConfig { threads: 4, reserve: 0, pin: false }).unwrap();
-    World { rt, mesh, map, agents, crowd: installed.crowd }
+    World { rt, kernels, mesh, map, agents, crowd: installed.crowd }
 }
 
 fn path_of(rt: &Runtime, id: u32) -> (Vec<[f32; 2]>, bool) {
@@ -73,7 +66,7 @@ fn path_of(rt: &Runtime, id: u32) -> (Vec<[f32; 2]>, bool) {
 }
 
 #[test]
-fn jobs_plan_like_the_reference() {
+fn jobs_plan_like_host_queries() {
     let mut w = world("plan_reference", 1000);
     w.rt.run_frame(1.0 / 60.0).unwrap();
     let exit = w.map.cells_of('E')[0];
@@ -86,11 +79,11 @@ fn jobs_plan_like_the_reference() {
             ((p[0] / w.map.cell) + 0.5 * w.map.width() as f32) as usize,
             ((p[2] / w.map.cell) + 0.5 * w.map.height() as f32) as usize,
         );
-        let want = w.mesh.find_path([start[0], start[2]], [g[0], g[2]], 0.3, &|_| 0.0);
+        let want = w.mesh.find_path(&mut w.kernels, [start[0], start[2]], [g[0], g[2]], 0.3, &[]).unwrap();
         let (got, complete) = path_of(&w.rt, id);
         let status = w.rt.fabric().read::<u32>(id, field(&w.rt, "NavAgent.status")).unwrap();
         let Some(want) = want else {
-            assert_eq!(status, 1, "no path in the reference: the job agrees");
+            assert_eq!(status, 1, "no path for the host query: the job agrees");
             continue;
         };
         let k = want.len().min(8);
@@ -141,7 +134,7 @@ fn agents_walk_to_the_goal() {
     // every agent stayed on the mesh
     for &id in &w.agents {
         let p = w.rt.fabric().read::<[f32; 3]>(id, field(&w.rt, "Transform.pos")).unwrap();
-        assert!(w.mesh.locate([p[0], p[2]]).is_some(), "agent {id} left the mesh at {p:?}");
+        assert!(locate(&w.mesh, [p[0], p[2]]).is_some(), "agent {id} left the mesh at {p:?}");
     }
 }
 
@@ -160,10 +153,8 @@ fn loaded_lanes_are_avoided() {
     // load the upper lane's polygons: the replan goes through the lower field
     let lane: Vec<u32> = (12..28)
         .filter_map(|x| {
-            w.mesh.locate({
-                let c = w.map.center(x, 4);
-                [c[0], c[2]]
-            })
+            let c = w.map.center(x, 4);
+            locate(&w.mesh, [c[0], c[2]])
         })
         .collect();
     let load = field(&w.rt, "NavCrowd.mass");
@@ -175,18 +166,9 @@ fn loaded_lanes_are_avoided() {
     w.rt.run_frame(1.0 / 60.0).unwrap();
     let (around, _) = path_of(&w.rt, id);
     assert!(around.iter().any(|q| q[1] > 2.0), "the replan avoids the loaded lane: {around:?}");
-    let reference = w
-        .mesh
-        .find_path(
-            [p[0], p[2]],
-            {
-                let e = w.map.cells_of('E')[0];
-                let g = w.map.center(e.0, e.1);
-                [g[0], g[2]]
-            },
-            0.3,
-            &|q| if lane.contains(&q) { 400.0 } else { 0.0 },
-        )
-        .unwrap();
+    let loads: Vec<f32> = (0..w.mesh.polys.len() as u32).map(|q| if lane.contains(&q) { 400.0 } else { 0.0 }).collect();
+    let e = w.map.cells_of('E')[0];
+    let g = w.map.center(e.0, e.1);
+    let reference = w.mesh.find_path(&mut w.kernels, [p[0], p[2]], [g[0], g[2]], 0.3, &loads).unwrap().unwrap();
     assert_eq!(around.len(), reference.len().min(8));
 }

@@ -2,9 +2,10 @@
 //! its `engine.ron` names the modules it uses and the `app` section (window, stepping, startup
 //! screens, players). [`App::open`] runs the load sequence every game used to hand-roll:
 //!
-//! 1. load the project and its modules, compile, create the fabric;
+//! 1. load the project and its modules, compile, create the fabric, build the modules' and the
+//!    project's kernels (spec 15 §2);
 //! 2. module load-time builds: SDF atlases (ui), generated meshes (render), the active map's
-//!    navmesh (nav), then native [`ModuleHost`]s;
+//!    navmesh (nav, kernel `nav_build`), then native [`ModuleHost`]s;
 //! 3. the gameplay tables (tuning with map exports and `--set` overrides);
 //! 4. build every module's and the project's jobs, solve the pipeline, start the runtime;
 //! 5. install the gameplay and UI tables, open the window (or an offscreen target), load the
@@ -24,6 +25,7 @@ use se_input::{Devices, RawEvent};
 use se_render::{Camera, RenderConfig, Renderer, Target, view_projection, win32};
 use se_schema::Project;
 use se_schema::gameplay::Value;
+use se_slang::kernel::{KernelLib, KernelOptions, build_kernels};
 use se_slang::{BuildOptions, build_jobs_with, host_cpu_features};
 use se_ui::Ui;
 use std::collections::BTreeMap;
@@ -112,10 +114,12 @@ pub struct LoadCtx<'a> {
     pub out_dir: &'a Path,
     /// `--var` values over `engine.ron` `app.vars`.
     pub vars: &'a BTreeMap<String, String>,
+    /// The modules' and the project's kernels (spec 15 §2).
+    pub kernels: &'a mut KernelLib,
 }
 
-/// Rust a project brings for a module of its own (D14.2): I/O and load-time builds. Game rules
-/// stay in Slang jobs.
+/// Rust a project brings for a module of its own (D14.2): I/O, and calling its kernels at load
+/// time. Algorithms are Slang kernels and jobs (spec 15).
 pub trait ModuleHost {
     /// Load-time builds into the fabric (before the tuning blobs and the jobs).
     fn prepare_fabric(&mut self, _cx: &mut LoadCtx) -> Result<(), String> {
@@ -201,6 +205,8 @@ pub struct App {
     pub rt: Runtime,
     pub game: Game,
     pub ui: Option<Ui>,
+    /// The modules' and the project's kernels (spec 15 §2), for load-time and run-time builds.
+    pub kernels: KernelLib,
     pub devices: Devices,
     devices_out: Option<DevicesWriter>,
     /// Slots and sources of the players last frame (join and leave messages).
@@ -258,6 +264,8 @@ impl App {
             game.override_tuning(path, v).map_err(|e| format!("--set {path}: {e}"))?;
         }
         let mut f = Fabric::create(compiled.arena, &compiled.schema).map_err(|e| format!("fabric: {e:?}"))?;
+        let ko = KernelOptions { out_dir: out_dir.join("kernels"), files: project.kernel_files(), cpu_features: host_cpu_features() };
+        let mut kernels = build_kernels(&f.schema(), &ko)?;
 
         // module load-time builds
         let mut ui = None;
@@ -269,19 +277,25 @@ impl App {
         if project.has_module("render") && !project.meshes.is_empty() {
             let meshes: Vec<_> = project.meshes.iter().map(|d| (d.name.clone(), d.def.clone())).collect();
             let outlines = ui.as_ref().map(|u| u as &dyn se_render::geometry::OutlineSource);
-            for (name, id) in se_render::geometry::build_meshes(&mut f, &meshes, outlines)? {
+            for (name, id) in se_render::geometry::build_meshes(&mut f, &mut kernels, &meshes, outlines)? {
                 game.name_asset(&name, id);
             }
         }
         if project.has_module("nav")
             && let Some((name, map)) = game.active_map().map(|(n, m)| (n.to_string(), m.clone()))
         {
-            let mesh = se_nav::NavMesh::build(&map)?;
-            let nav = se_nav::install(&mut f, &mesh)?;
+            let (_, nav) = se_nav::build_and_install(&mut kernels, &mut f, &map)?;
             game.name_asset(&format!("nav.{name}"), nav.mesh);
         }
         for h in &mut hosts {
-            h.prepare_fabric(&mut LoadCtx { project: &project, fabric: &mut f, game: &mut game, out_dir: &out_dir, vars: &opts.vars })?;
+            h.prepare_fabric(&mut LoadCtx {
+                project: &project,
+                fabric: &mut f,
+                game: &mut game,
+                out_dir: &out_dir,
+                vars: &opts.vars,
+                kernels: &mut kernels,
+            })?;
         }
         game.prepare_fabric(&mut f)?;
 
@@ -400,6 +414,7 @@ impl App {
             rt,
             game,
             ui,
+            kernels,
             devices,
             devices_out,
             seen: [None; 8],

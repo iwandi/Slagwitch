@@ -36,11 +36,25 @@ pub fn compile(
     out_dir: &Path,
     cpu_features: Option<&str>,
 ) -> Result<Compiled, String> {
-    let gen_path = out_dir.join("jobs_generated.slang");
+    compile_named("jobs", search, sources, generated, out_dir, cpu_features)
+}
+
+/// [`compile`] into `<name>_cpu.dll` (`<name>_generated.slang`, `<name>_cpu.json`): jobs and
+/// kernels (spec 15) build side by side in one directory.
+pub fn compile_named(
+    name: &str,
+    search: &[PathBuf],
+    sources: &[PathBuf],
+    generated: &str,
+    out_dir: &Path,
+    cpu_features: Option<&str>,
+) -> Result<Compiled, String> {
+    let gen_path = out_dir.join(format!("{name}_generated.slang"));
     std::fs::write(&gen_path, generated).map_err(|e| format!("{}: {e}", gen_path.display()))?;
-    let obj = out_dir.join("jobs_cpu.obj");
-    let dll = out_dir.join("jobs_cpu.dll");
-    let refl = out_dir.join("jobs_cpu.json");
+    let obj = out_dir.join(format!("{name}_cpu.obj"));
+    let dll = out_dir.join(format!("{name}_cpu.dll"));
+    let refl = out_dir.join(format!("{name}_cpu.json"));
+    let module = format!("{name}_cpu");
 
     let mut cmd = Command::new(env!("SE_SLANGC"));
     cmd.env("SLANG_LLVM_SCALARIZE", "1");
@@ -53,7 +67,7 @@ pub fn compile(
     }
     cmd.args([
         "-module-name",
-        "jobs_cpu",
+        module.as_str(),
         "-target",
         "object-code",
         "-O3",
@@ -81,7 +95,14 @@ pub fn compile(
     }
 
     let text = std::fs::read_to_string(&refl).map_err(|e| e.to_string())?;
-    let j = json::parse(&text)?;
+    let (entries, _) = read_reflection(&text)?;
+    Ok(Compiled { dll, entries })
+}
+
+/// Entry layouts from `-reflection-json` output, and every entry parameter's JSON (kernels read
+/// their buffers' element layouts from it).
+pub fn read_reflection(text: &str) -> Result<(BTreeMap<String, EntryLayout>, Json), String> {
+    let j = json::parse(text)?;
     let mut entries = BTreeMap::new();
     for e in j.get("entryPoints").map(Json::arr).unwrap_or(&[]) {
         let name = e.get("name").and_then(Json::str).unwrap_or("").to_string();
@@ -105,5 +126,5 @@ pub fn compile(
         }
         entries.insert(name, EntryLayout { params, size });
     }
-    Ok(Compiled { dll, entries })
+    Ok((entries, j))
 }

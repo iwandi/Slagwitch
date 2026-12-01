@@ -1,8 +1,8 @@
 // Body setup as jobs (spec 14 §5, S3): a collider's bounding radius and a body's mass properties
 // follow from its shape and density, so templates and hosts write only those. Bodies that are set
 // up already (radius > 0; inverse mass > 0, density <= 0 or kinematic) are left alone; hulls (P3e)
-// get their mass from the host, which knows their volume and inertia.
-//   body_setup  collider_setup, mass_setup
+// get their mass from the volume and inertia `hull_build` (hull.slang, spec 15 C2) gave them.
+//   body_setup  collider_setup, mass_setup, hull_mass_setup
 import fabric;
 import schema;
 import physics_lib;
@@ -60,6 +60,12 @@ void mass_setup([Field("Collider.shape")] uint shape, [Field("Collider.extent")]
         m = mc + ms;
         i = float3(ix, iy, ix);
     }
+    setup_mass(m, i, rot, inv_mass, inv_i, world);
+}
+
+// Inverse mass and inertia, and the world inverse inertia R diag(1 / i) R^T.
+void setup_mass(float m, float3 i, float4 rot, out float inv_mass, out float3 inv_i, out float3x3 world)
+{
     inv_mass = 1.0 / m;
     inv_i = 1.0 / i;
     float3 c0 = qrot(rot, float3(1.0, 0.0, 0.0));
@@ -68,4 +74,18 @@ void mass_setup([Field("Collider.shape")] uint shape, [Field("Collider.extent")]
     for (uint r = 0u; r < 3u; ++r)
         for (uint c = 0u; c < 3u; ++c)
             world[r][c] = inv_i.x * c0[r] * c0[c] + inv_i.y * c1[r] * c1[c] + inv_i.z * c2[r] * c2[c];
+}
+
+// Hulls: mass and principal moments from the hull's volume and inertia per unit density.
+[Job("hull_mass_setup")]
+[Phase("body_setup")]
+[Without("Kinematic")]
+[After("mass_setup")]
+void hull_mass_setup([Field("Collider.shape")] uint shape, [Field("Collider.density")] float density, [Field("Hull.volume")] float volume,
+                     [Field("Hull.inertia")] float3 inertia, [Field("Transform.rot")] float4 rot, [Field("Mass.inv_mass")] inout float inv_mass,
+                     [Field("Mass.inv_inertia")] inout float3 inv_i, [Field("Mass.inv_inertia_world")] inout float3x3 world)
+{
+    if (inv_mass > 0.0 || density <= 0.0 || shape != 3u || volume <= 0.0)
+        return;
+    setup_mass(density * volume, density * inertia, rot, inv_mass, inv_i, world);
 }

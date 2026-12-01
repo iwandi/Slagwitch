@@ -297,7 +297,7 @@ fn generic_arg(ty: &slang::TypeRef, generic: &str) -> Option<String> {
 }
 
 /// Element type of `Span<T>` / `RWSpan<T>`, spaces removed (e.g. `vector<float,3>`).
-fn generic_arg_full(ty: &slang::TypeRef) -> Option<String> {
+pub(crate) fn generic_arg_full(ty: &slang::TypeRef) -> Option<String> {
     let full = ty.full_name();
     let (_, rest) = full.split_once('<')?;
     let inner = rest.strip_suffix('>')?;

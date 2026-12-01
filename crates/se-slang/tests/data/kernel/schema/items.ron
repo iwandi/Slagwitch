@@ -1,0 +1,14 @@
+#![enable(implicit_some, unwrap_newtypes)]
+// The kernel test (spec 15 §2): an asset type as a kernel output element.
+Schema(
+    components: {
+        "Tag": (fields: [ (name: "v", ty: U32) ]),
+    },
+    assets: {
+        "Item": (fields: [
+            (name: "a", ty: U32),
+            (name: "h", ty: U64),
+            (name: "p", ty: F32x3),
+        ]),
+    },
+)

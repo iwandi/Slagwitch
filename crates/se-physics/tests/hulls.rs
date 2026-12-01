@@ -1,5 +1,5 @@
 //! P3e (spec 08): convex hulls (GJK, EPA and support-face clipping) against every shape, rays,
-//! sweeps and continuous collision.
+//! sweeps and continuous collision; the hull build itself (kernel `hull_build`, spec 15 C2).
 mod common;
 use common::*;
 use se_fabric::Fabric;
@@ -10,7 +10,7 @@ fn box_hull(h: [f32; 3]) -> Arc<Hull> {
     let pts: Vec<[f32; 3]> = (0..8)
         .map(|i| [if i & 1 != 0 { h[0] } else { -h[0] }, if i & 2 != 0 { h[1] } else { -h[1] }, if i & 4 != 0 { h[2] } else { -h[2] }])
         .collect();
-    Arc::new(Hull::new(&pts).unwrap())
+    Arc::new(hull(&pts).unwrap())
 }
 
 /// A hull placed with its input points' frame at `at` (unrotated).
@@ -55,7 +55,7 @@ fn hulls_rest_on_boxes_spheres_capsules_and_each_other() {
     let cap = BodyDef { rot: [0.0, 0.0, -s2, s2], ..BodyDef::new([6.5, 1.2, 0.8], Shape::Capsule { radius: 0.2, half_height: 0.4 }) };
     let cap = spawn(&mut f, "dynamic", &[cap])[0];
     // a tetrahedron dropped point first, tilted, tips over onto a face
-    let tet = Arc::new(Hull::new(&[[0.0, -0.6, 0.0], [0.6, 0.3, 0.0], [-0.3, 0.3, 0.5], [-0.3, 0.3, -0.5]]).unwrap());
+    let tet = Arc::new(hull(&[[0.0, -0.6, 0.0], [0.6, 0.3, 0.0], [-0.3, 0.3, 0.5], [-0.3, 0.3, -0.5]]).unwrap());
     let (tp, tq) = tet.place([-6.0, 2.0, 0.0], [0.0, 0.0, 0.2f32.sin(), 0.2f32.cos()]);
     let t = spawn(&mut f, "dynamic", &[BodyDef { rot: tq, ..BodyDef::new(tp, Shape::Hull(tet.clone())) }])[0];
     let mut rt = runtime(&m, f, 4);
@@ -97,7 +97,7 @@ fn a_heap_of_rocks_settles_without_sinking() {
                     [s * r * a.cos() * 1.2, s * z * 0.8, s * r * a.sin()]
                 })
                 .collect();
-            Arc::new(Hull::new(&pts).unwrap())
+            Arc::new(hull(&pts).unwrap())
         })
         .collect();
     let defs: Vec<BodyDef> = (0..40)
@@ -138,7 +138,7 @@ fn rays_sweeps_and_fast_hulls_hit_hulls() {
     // a thin static hull wall and a fast rock
     let wall = box_hull([0.05, 2.0, 2.0]);
     spawn(&mut f, "static", &[hull_body(&wall, [20.0, 2.0, 0.0])]);
-    let rock = Arc::new(Hull::new(&[[0.0, 0.2, 0.0], [0.2, -0.1, 0.1], [-0.2, -0.1, 0.1], [0.0, -0.1, -0.2], [0.0, 0.0, 0.25]]).unwrap());
+    let rock = Arc::new(hull(&[[0.0, 0.2, 0.0], [0.2, -0.1, 0.1], [-0.2, -0.1, 0.1], [0.0, -0.1, -0.2], [0.0, 0.0, 0.25]]).unwrap());
     let (pos0, rot0) = rock.place([10.0, 1.5, 0.0], [0.0, 0.0, 0.0, 1.0]);
     // 1 m per frame, ten times the wall's thickness (at 300 m/s its tip is stopped but the impact
     // swings the rest through the wall: spec 08 §14)
@@ -191,7 +191,7 @@ fn hulls_beyond_32_points_share_one_blob() {
             [0.5 * r * a.cos(), 0.5 * z, 0.5 * r * a.sin()]
         })
         .collect();
-    let ball = Arc::new(Hull::new(&pts).unwrap());
+    let ball = Arc::new(hull(&pts).unwrap());
     assert_eq!(ball.points.len(), 64);
     let ids = spawn(
         &mut f,
@@ -219,4 +219,66 @@ fn hulls_beyond_32_points_share_one_blob() {
     // the third ball lands on the second and rolls off it: never inside it (two radii apart, less
     // the facets' depth below the sphere)
     assert!(closest > 0.95, "the balls overlapped: {closest}");
+}
+
+#[test]
+fn a_box_hull_has_the_box_mass_properties() {
+    // a 2 x 1 x 0.5 box off the origin, with interior and face points that must be dropped
+    let mut pts = Vec::new();
+    for i in 0..8 {
+        pts.push([
+            3.0 + if i & 1 != 0 { 1.0 } else { -1.0 },
+            1.0 + if i & 2 != 0 { 0.5 } else { -0.5 },
+            if i & 4 != 0 { 0.25 } else { -0.25 },
+        ]);
+    }
+    pts.extend([[3.0, 1.0, 0.0], [3.5, 1.0, 0.25], [2.5, 1.2, -0.1]]);
+    let h = hull(&pts).unwrap();
+    assert_eq!(h.points.len(), 8);
+    assert_eq!(h.triangles.len(), 12);
+    assert!((h.volume - 1.0).abs() < 1e-5, "volume {}", h.volume);
+    assert!((h.center[0] - 3.0).abs() < 1e-5 && (h.center[1] - 1.0).abs() < 1e-5 && h.center[2].abs() < 1e-5);
+    // box inertia per unit density: V/12 (b^2 + c^2) with full lengths 2, 1, 0.5
+    let mut want = [1.0 / 12.0 * (1.0 + 0.25), 1.0 / 12.0 * (4.0 + 0.25), 1.0 / 12.0 * (4.0 + 1.0)];
+    let mut got = h.inertia;
+    want.sort_by(f32::total_cmp);
+    got.sort_by(f32::total_cmp);
+    for k in 0..3 {
+        assert!((got[k] - want[k]).abs() < 1e-5, "inertia {got:?} vs {want:?}");
+    }
+    assert!((h.inner - 0.25).abs() < 1e-5, "inner {}", h.inner);
+    // extent and radius in the body frame (the principal axes are the box axes, in some order)
+    let mut e = h.extent;
+    e.sort_by(f32::total_cmp);
+    assert!((e[0] - 0.25).abs() < 1e-5 && (e[1] - 0.5).abs() < 1e-5 && (e[2] - 1.0).abs() < 1e-5, "extent {:?}", h.extent);
+    assert!((h.radius - (1.0f32 + 0.25 + 0.0625).sqrt()).abs() < 1e-5, "radius {}", h.radius);
+    // the body frame maps back onto the input points
+    for p in &h.points {
+        let w = qrot(h.rotation, *p);
+        let x = [w[0] + h.center[0], w[1] + h.center[1], w[2] + h.center[2]];
+        assert!(pts.iter().any(|q| (0..3).all(|k| (q[k] - x[k]).abs() < 1e-4)), "{x:?} is not an input corner");
+    }
+    // every triangle faces outward
+    for t in &h.triangles {
+        let [a, b, c] = t.map(|i| h.points[i as usize]);
+        let n = [
+            (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]),
+            (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]),
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+        ];
+        assert!(n[0] * a[0] + n[1] * a[1] + n[2] * a[2] > 0.0, "triangle {t:?} faces inward");
+    }
+}
+
+#[test]
+fn hulls_reject_too_few_flat_and_oversized_point_sets() {
+    assert!(hull(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).unwrap_err().contains("at least 4"));
+    assert!(hull(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]).unwrap_err().contains("flat"));
+    let ring: Vec<[f32; 3]> = (0..80)
+        .map(|k| {
+            let a = k as f32 * 0.0785;
+            [a.cos(), (k % 2) as f32, a.sin()]
+        })
+        .collect();
+    assert!(hull(&ring).unwrap_err().contains("more than 64"));
 }

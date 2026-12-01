@@ -312,6 +312,13 @@ impl Project {
         v.extend(slang_files(&self.dir.join("jobs")));
         v
     }
+    /// The Slang kernel files (spec 15 §2): every module's `kernels`, then the project's
+    /// `kernels/*.slang`.
+    pub fn kernel_files(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.modules.iter().flat_map(|m| m.cfg.kernels.iter().map(|f| m.dir.join(f))).collect();
+        v.extend(slang_files(&self.dir.join("kernels")));
+        v
+    }
     /// Directories holding the modules' prelude libraries (import search paths).
     pub fn prelude_files(&self) -> Vec<PathBuf> {
         self.modules.iter().flat_map(|m| m.cfg.prelude.iter().map(|f| m.dir.join(f))).collect()

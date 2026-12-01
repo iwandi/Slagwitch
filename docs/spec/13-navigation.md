@@ -24,7 +24,7 @@ Maps({
 
 ## 3. The navmesh (`se-nav`)
 
-- **Build** (`NavMesh::build`): walkable cells merged greedily into rectangles of one cost (convex polygons); polygons sharing an edge get a link each way with the shared segment as the portal; a cell table maps every cell to its polygon (point location in O(1)).
+- **Build** (the kernel `nav_build`, spec 15 C1; `NavMesh::build` calls it): walkable cells merged greedily into rectangles of one cost (convex polygons); polygons sharing an edge get a link each way with the shared segment as the portal; a cell table maps every cell to its polygon (point location in O(1)).
 - **Assets** (nav module): `NavMesh` (blob ids, counts, grid size, cell size, origin), `NavPoly` (rect, cost, links, its crowd entity), `NavLink` (target polygon, portal), `NavCell` (polygon of a cell or none).
 - **Crowd entities:** one `NavCrowd { load, area }` per polygon, spawned by `se_nav::install`.
 
@@ -79,6 +79,8 @@ Projects list the three phases in that order before their movement phase.
 | N2 | Crowd cost: each polygon's cost × (1 + 2 × load / area); agents put their weight on their polygon each frame (keyed `CrowdMark` commands). |
 | N3 | `examples/towers` (`towers.rs`): a 92 × 56 level with three lanes, rough fields, narrows and 24 tower sites; growing waves (or `--rate`), three enemy kinds, gun and freeze towers; frozen enemies weigh 1 000 (pushing) and 8 (crowd load); mass-weighted pushing through the spatial domain and out of walls; procedural shapes for everything; health bars; a HUD. `--map maze` adds 900 pillars (547 polygons, 2 102 links). |
 | N4 | Measured below. |
+
+(Spec 15 C1, 2026-12-01: the build is the Slang kernel `nav_build`; the Rust reference A* is gone, host queries run the jobs' own A* and funnel through the kernel `nav_find_path`, and the tests below run against the kernels.)
 
 **Tests**: `se-nav` unit tests (polygons cover exactly the walkable cells, symmetric links, a corner path stays on the mesh, 60 random paths on a maze between the straight line and 1.1 × the 8-connected grid optimum), `se-nav/tests/plan.rs` (1 000 agents: the jobs' paths match the reference corner for corner for at least 95 %, the rest within 1 % in length; 300 agents walk to the goal and stay on the mesh; a loaded lane sends the replan through the other route).
 

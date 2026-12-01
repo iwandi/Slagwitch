@@ -5,9 +5,9 @@ Status: **implemented** (2026-11-30: K0–K4, S0–S4, I0–I2, P0–P4, B0–B1
 ## 1. Goals
 
 - **A game is a project, not a program.** A project is config, Slang jobs and assets. `se_app::main()` (or the `slagwitch` binary) runs it. The geowars and towers examples carry no game Rust.
-- **Modules plug in one way.** A module is a directory with a `module.ron`. It brings schema, patterns, jobs, phases and config roles. Rust module hosts exist only for I/O and load-time builds (atlases, navmeshes, hulls, imports).
+- **Modules plug in one way.** A module is a directory with a `module.ron`. It brings schema, patterns, jobs, phases and config roles. Rust module hosts exist only for I/O and load-time builds (atlases, navmeshes, hulls, imports). **Superseded by spec 15:** load-time builds are algorithms and belong in Slang (kernels); Rust module hosts keep I/O and bindings only.
 - **Engine state the game needs lives in the fabric.** The window's view, the camera, engine statistics and input devices are components. Jobs read and write them; the host reads the camera.
-- **Policy in Slang, primitives in Rust.** Rust keeps memory, threads, dispatch, compile, sort and I/O. Relations, pools, templates, clocks, input mapping and player slots become engine jobs and Slang libraries.
+- **Policy in Slang, primitives in Rust.** Rust keeps memory, threads, dispatch, compile, sort and I/O (spec 15 narrows this: every algorithm, sorting included, is Slang). Relations, pools, templates, clocks, input mapping and player slots become engine jobs and Slang libraries.
 
 ## 2. Decisions
 
@@ -190,7 +190,7 @@ The engine patterns `view`, `stats` and `devices` are singletons spawned by the 
 
 ### S3 — body setup as jobs
 
-- Physics module job file `jobs/setup.slang`, phase `body_setup` (first): `collider_setup` derives the bounding radius from shape and extent; `mass_setup` derives inverse mass, local and world inverse inertia from `Collider.density` (new field, default 1000) for spheres, boxes and capsules. Bodies already set up are skipped (radius > 0; inverse mass > 0, density ≤ 0, `Kinematic`). `Fields::write` writes shape, extent and density only (hulls and kinematic bodies are still set up on the host: it knows hull volumes and inertia). `se_physics::job_files()` replaces `job_file()`.
+- Physics module job file `jobs/setup.slang`, phase `body_setup` (first): `collider_setup` derives the bounding radius from shape and extent; `mass_setup` derives inverse mass, local and world inverse inertia from `Collider.density` (new field, default 1000) for spheres, boxes and capsules. Bodies already set up are skipped (radius > 0; inverse mass > 0, density ≤ 0, `Kinematic`). `Fields::write` writes shape, extent and density only (hulls and kinematic bodies are still set up on the host: it knows hull volumes and inertia; spec 15 C2 moved hulls to the kernel `hull_build` and the `hull_mass_setup` job). `se_physics::job_files()` replaces `job_file()`.
 - Physics configuration is fabric data: `PhysicsWorld` (gravity, `max_radius`, `max_static_radius`, with the old values as defaults) on the physics module's `physics_world` singleton, read by `find_pairs`, `integrate_velocities`, `finalize` and the test scene's probe and walk jobs through `Global<PhysicsWorld>`. `se_physics::configure(&mut Runtime, ..)` writes it (spawning the singleton where no gameplay install did). `Global<C>` now reads its value once per batch.
 
 ### K4 (partial) — the physics demo on the app

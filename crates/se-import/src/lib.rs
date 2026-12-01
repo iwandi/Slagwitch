@@ -5,7 +5,7 @@
 //! carries the meshes to the renderer. Host service (D9), load-time work.
 //!
 //! ```ignore
-//! let model = se_import::import(rt.fabric_mut(), "crate.glb".as_ref())?;
+//! let model = se_import::import(rt.fabric_mut(), &mut kernels, "crate.glb".as_ref())?;
 //! let ids = se_import::spawn_model(rt.fabric_mut(), model.id, "prop", Placement::default())?;
 //! ```
 mod ffi;
@@ -13,6 +13,7 @@ mod ffi;
 use se_fabric::Fabric;
 use se_render::assets::{AssetTypes, MATERIAL_ALPHA_BLEND, MATERIAL_ALPHA_MASK, MATERIAL_DOUBLE_SIDED, NONE};
 use se_render::{MaterialRecord, Mesh, Vertex};
+use se_slang::kernel::KernelLib;
 use std::path::Path;
 
 /// One mesh of a scene: triangles with normals, UVs (set 0) and tangents where the file has them.
@@ -175,8 +176,8 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 /// Stores a loaded scene in the fabric: texture sources, materials, meshes (meshlets, groups) and
-/// the model with its node hierarchy.
-pub fn store(f: &mut Fabric, scene: &Scene) -> Result<Model, String> {
+/// the model with its node hierarchy. `k`: the render module's kernels (meshlets).
+pub fn store(f: &mut Fabric, k: &mut KernelLib, scene: &Scene) -> Result<Model, String> {
     AssetTypes::of(f)?; // the render module is there
     let mt = ModelTypes::of(f)?;
     let mut materials = Vec::new();
@@ -192,7 +193,7 @@ pub fn store(f: &mut Fabric, scene: &Scene) -> Result<Model, String> {
     }
     let meshes: Vec<Mesh> = scene.meshes.iter().map(|m| m.mesh.clone()).collect();
     let mats: Vec<u32> = scene.meshes.iter().map(|m| materials.get(m.material as usize).copied().unwrap_or(NONE)).collect();
-    let mesh_ids = se_render::store_meshes(f, &meshes, &mats)?;
+    let mesh_ids = se_render::store_meshes(f, k, &meshes, &mats)?;
     let mut nodes = Vec::new();
     let mut refs: Vec<u32> = Vec::new();
     for n in &scene.nodes {
@@ -212,8 +213,8 @@ pub fn store(f: &mut Fabric, scene: &Scene) -> Result<Model, String> {
 }
 
 /// `Scene::load` + `store`.
-pub fn import(f: &mut Fabric, path: &Path) -> Result<Model, String> {
-    store(f, &Scene::load(path)?)
+pub fn import(f: &mut Fabric, k: &mut KernelLib, path: &Path) -> Result<Model, String> {
+    store(f, k, &Scene::load(path)?)
 }
 
 /// Where a spawned model goes: its root's transform.

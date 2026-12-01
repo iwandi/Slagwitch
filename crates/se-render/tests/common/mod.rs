@@ -3,8 +3,10 @@ use se_exec::Executor;
 use se_exec::plan::SolveOptions;
 use se_exec::runtime::{Runtime, RuntimeConfig};
 use se_fabric::Fabric;
+use se_slang::kernel::{KernelLib, KernelOptions, build_kernels};
 use se_slang::{BuildOptions, build_jobs, host_cpu_features};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub fn data() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/scene")
@@ -17,6 +19,15 @@ pub fn out_dir(test: &str) -> PathBuf {
 pub fn fabric() -> Fabric {
     let c = se_schema::load_and_compile(&data()).unwrap_or_else(|e| panic!("{}", se_schema::report(&e)));
     Fabric::create(c.arena, &c.schema).unwrap()
+}
+
+/// The render module's kernels (meshes, meshlets), built once per test binary.
+pub fn kernels() -> &'static Mutex<KernelLib> {
+    static K: OnceLock<Mutex<KernelLib>> = OnceLock::new();
+    K.get_or_init(|| {
+        let opts = KernelOptions { out_dir: out_dir("kernels"), files: se_render::kernel_files(), cpu_features: host_cpu_features() };
+        Mutex::new(build_kernels(&fabric().schema(), &opts).unwrap_or_else(|e| panic!("build_kernels:\n{e}")))
+    })
 }
 
 /// The scene project's runtime (job `spin`), on `threads` workers.

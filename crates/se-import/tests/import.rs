@@ -27,6 +27,16 @@ fn fabric() -> Fabric {
     Fabric::create(c.arena, &c.schema).unwrap()
 }
 
+/// The render module's kernels (meshlets).
+fn kernels(f: &Fabric, test: &str) -> se_slang::kernel::KernelLib {
+    let opts = se_slang::kernel::KernelOptions {
+        out_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("se-import/kernels").join(test),
+        files: se_render::kernel_files(),
+        cpu_features: se_slang::host_cpu_features(),
+    };
+    se_slang::kernel::build_kernels(&f.schema(), &opts).unwrap_or_else(|e| panic!("{e}"))
+}
+
 fn b64(b: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
@@ -124,7 +134,8 @@ fn a_gltf_model_lands_in_the_fabric() {
     assert!(names.contains(&"base") && names.contains(&"lid") && names.contains(&"side"), "{names:?}");
 
     let mut f = fabric();
-    let model = se_import::store(&mut f, &scene).unwrap();
+    let mut k = kernels(&f, "gltf");
+    let model = se_import::store(&mut f, &mut k, &scene).unwrap();
     let t = AssetTypes::of(&f).unwrap();
     let rec: MeshRecord = mesh_record(&f, model.meshes[0]).unwrap();
     assert_eq!(rec.material, model.materials[0]);
@@ -181,7 +192,8 @@ fn a_large_imported_mesh_renders_from_the_fabric() {
         RuntimeConfig { threads: 2, reserve: 0, pin: false },
     )
     .unwrap();
-    let model = se_import::store(rt.fabric_mut(), &scene).unwrap();
+    let mut k = kernels(rt.fabric(), "render");
+    let model = se_import::store(rt.fabric_mut(), &mut k, &scene).unwrap();
     let rec = mesh_record(rt.fabric(), model.meshes[0]).unwrap();
     assert!(rec.meshlet_count > 200 && rec.group_count > 6, "{rec:?}");
     spawn_model(rt.fabric_mut(), model.id, "prop", Placement::default()).unwrap();

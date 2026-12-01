@@ -3,9 +3,11 @@ use se_exec::Executor;
 use se_exec::plan::SolveOptions;
 use se_exec::runtime::{Runtime, RuntimeConfig};
 use se_fabric::Fabric;
-use se_physics::{BodyDef, Fields, Shape};
+use se_physics::{BodyDef, Fields, Hull, Shape};
+use se_slang::kernel::{KernelLib, KernelOptions, build_kernels};
 use se_slang::{BuildOptions, JobModule, build_jobs, host_cpu_features};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const DT: f32 = 1.0 / 60.0;
 
@@ -26,6 +28,25 @@ pub fn module(test: &str) -> JobModule {
         cpu_features: host_cpu_features(),
     };
     build_jobs(&f.schema(), &opts).unwrap_or_else(|e| panic!("build_jobs:\n{e}"))
+}
+
+/// The test project's kernels (the physics module's `hull_build`), built once per test binary.
+fn kernels() -> &'static Mutex<KernelLib> {
+    static K: OnceLock<Mutex<KernelLib>> = OnceLock::new();
+    K.get_or_init(|| {
+        let project = se_schema::load_project(&data()).unwrap_or_else(|e| panic!("{}", se_schema::report(&e)));
+        let opts = KernelOptions {
+            out_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("se-physics").join("kernels"),
+            files: project.kernel_files(),
+            cpu_features: host_cpu_features(),
+        };
+        Mutex::new(build_kernels(&fabric().schema(), &opts).unwrap_or_else(|e| panic!("build_kernels:\n{e}")))
+    })
+}
+
+/// The convex hull of `pts` (the kernel `hull_build`).
+pub fn hull(pts: &[[f32; 3]]) -> Result<Hull, String> {
+    Hull::new(&mut kernels().lock().unwrap(), pts)
 }
 
 pub fn runtime(m: &JobModule, f: Fabric, threads: usize) -> Runtime {

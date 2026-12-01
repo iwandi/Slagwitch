@@ -5,6 +5,7 @@
 //! running are drawn after the next mirror sync. Load-time work: allocates.
 use crate::mesh::{Group, Mesh, Meshlet, Vertex};
 use se_fabric::Fabric;
+use se_slang::kernel::KernelLib;
 
 /// No asset (a mesh without material, a material without texture).
 pub const NONE: u32 = u32::MAX;
@@ -239,21 +240,24 @@ pub fn store_sdf_atlas(
     add(f, t.sdf_atlas, bytes(&[rec]))
 }
 
-/// The data blobs of one mesh level and its record (LODs and material filled in by the caller).
-fn store_level(f: &mut Fabric, t: &AssetTypes, m: &Mesh) -> Result<MeshRecord, String> {
+/// The data blobs of one mesh level and its record (LODs and material filled in by the caller);
+/// the meshlets from the kernel `meshlet_build`.
+fn store_level(f: &mut Fabric, k: &mut KernelLib, t: &AssetTypes, m: &Mesh) -> Result<MeshRecord, String> {
     if !m.indices.len().is_multiple_of(3) || m.indices.iter().any(|&i| i as usize >= m.vertices.len()) {
         return Err("mesh indices are not triangles over its vertices".into());
     }
-    let ml = m.meshlets();
+    // the kernel's outputs go into the fabric without an intermediate copy
+    let out = k.call("meshlet_build")?.input("vertices", &m.vertices)?.input("indices", &m.indices)?.run()?;
+    let (meshlets, groups) = (out.slice::<Meshlet>("meshlets")?, out.slice::<Group>("groups")?);
     Ok(MeshRecord {
-        sphere: ml.sphere,
+        sphere: out.slice::<[f32; 4]>("sphere")?.first().copied().ok_or("meshlet_build wrote no sphere")?,
         vertices: add(f, t.vertex, bytes(&m.vertices))?,
-        meshlets: add(f, t.meshlet, bytes(&ml.meshlets))?,
-        meshlet_vertices: add(f, t.meshlet_vertex, bytes(&ml.vertices))?,
-        meshlet_triangles: add(f, t.meshlet_triangle, bytes(&ml.triangles))?,
-        groups: add(f, t.group, bytes(&ml.groups))?,
-        group_count: ml.groups.len() as u32,
-        meshlet_count: ml.meshlets.len() as u32,
+        meshlets: add(f, t.meshlet, bytes(meshlets))?,
+        meshlet_vertices: add(f, t.meshlet_vertex, bytes(out.slice::<u32>("meshlet_vertices")?))?,
+        meshlet_triangles: add(f, t.meshlet_triangle, bytes(out.slice::<u32>("meshlet_triangles")?))?,
+        groups: add(f, t.group, bytes(groups))?,
+        group_count: groups.len() as u32,
+        meshlet_count: meshlets.len() as u32,
         lod_first: 0,
         lod_count: 0,
         material: NONE,
@@ -262,17 +266,17 @@ fn store_level(f: &mut Fabric, t: &AssetTypes, m: &Mesh) -> Result<MeshRecord, S
 
 /// Stores `meshes` (with their LOD chains) and returns their ids, consecutive in order: the
 /// first call on a fabric gives them ids 0.. like the M8a mesh table. Each mesh gets material
-/// `materials[i]` if given (else none).
-pub fn store_meshes(f: &mut Fabric, meshes: &[Mesh], materials: &[u32]) -> Result<Vec<u32>, String> {
+/// `materials[i]` if given (else none). `k`: the render module's kernels (meshlets).
+pub fn store_meshes(f: &mut Fabric, k: &mut KernelLib, meshes: &[Mesh], materials: &[u32]) -> Result<Vec<u32>, String> {
     let t = AssetTypes::of(f)?;
     // the records of the meshes first, so their ids are consecutive; LOD levels follow
     let ids: Vec<u32> = (0..meshes.len()).map(|_| add(f, t.mesh, bytes(&[MeshRecord::default()]))).collect::<Result<_, _>>()?;
-    for (k, m) in meshes.iter().enumerate() {
-        let mut rec = store_level(f, &t, m)?;
-        rec.material = materials.get(k).copied().unwrap_or(NONE);
+    for (i, m) in meshes.iter().enumerate() {
+        let mut rec = store_level(f, k, &t, m)?;
+        rec.material = materials.get(i).copied().unwrap_or(NONE);
         let mut lod_ids = Vec::new();
         for l in &m.lods {
-            let mut lr = store_level(f, &t, l)?;
+            let mut lr = store_level(f, k, &t, l)?;
             lr.material = rec.material;
             lod_ids.push(add(f, t.mesh, bytes(&[lr]))?);
         }
@@ -280,23 +284,23 @@ pub fn store_meshes(f: &mut Fabric, meshes: &[Mesh], materials: &[u32]) -> Resul
             rec.lod_first = first;
             rec.lod_count = lod_ids.len() as u32;
         }
-        f.set_asset(t.mesh, ids[k], bytes(&[rec])).map_err(|e| format!("{e:?}"))?;
+        f.set_asset(t.mesh, ids[i], bytes(&[rec])).map_err(|e| format!("{e:?}"))?;
     }
     Ok(ids)
 }
 
 /// Replaces mesh `id` (and its LOD chain) with `m`: new data blobs, the same id. The old blobs
 /// stay, unused.
-pub fn replace_mesh(f: &mut Fabric, id: u32, m: &Mesh, material: u32) -> Result<(), String> {
+pub fn replace_mesh(f: &mut Fabric, k: &mut KernelLib, id: u32, m: &Mesh, material: u32) -> Result<(), String> {
     let t = AssetTypes::of(f)?;
     if id >= f.asset_count(t.mesh) {
         return Err(format!("no mesh {id}"));
     }
-    let mut rec = store_level(f, &t, m)?;
+    let mut rec = store_level(f, k, &t, m)?;
     rec.material = material;
     let mut lod_ids = Vec::new();
     for l in &m.lods {
-        let mut lr = store_level(f, &t, l)?;
+        let mut lr = store_level(f, k, &t, l)?;
         lr.material = material;
         lod_ids.push(add(f, t.mesh, bytes(&[lr]))?);
     }
@@ -308,6 +312,6 @@ pub fn replace_mesh(f: &mut Fabric, id: u32, m: &Mesh, material: u32) -> Result<
 }
 
 /// Stores one mesh; returns its id.
-pub fn store_mesh(f: &mut Fabric, m: &Mesh, material: u32) -> Result<u32, String> {
-    Ok(store_meshes(f, std::slice::from_ref(m), &[material])?[0])
+pub fn store_mesh(f: &mut Fabric, k: &mut KernelLib, m: &Mesh, material: u32) -> Result<u32, String> {
+    Ok(store_meshes(f, k, std::slice::from_ref(m), &[material])?[0])
 }

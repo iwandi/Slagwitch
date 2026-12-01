@@ -167,6 +167,7 @@ name = "se-slang"
 version = "0.1.0"
 dependencies = [
  "se-fabric",
+ "se-schema",
 ]
 
 [[package]]

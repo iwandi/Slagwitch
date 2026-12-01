@@ -107,10 +107,17 @@ fn main() {
         Some(w) => Target::Window(w),
         None => Target::Offscreen { width: 1600, height: 900 },
     };
-    let meshes = [Mesh::cube(), Mesh::sphere_lods(24, 16, 3)];
+    // the render module's kernels (spec 15 C3): the meshes and their meshlets
+    let ko = se_slang::kernel::KernelOptions {
+        out_dir: out.join("kernels"),
+        files: se_render::kernel_files(),
+        cpu_features: host_cpu_features(),
+    };
+    let mut k = se_slang::kernel::build_kernels(&rt.fabric().schema(), &ko).unwrap_or_else(|e| panic!("{e}"));
+    let meshes = [Mesh::cube(&mut k).unwrap(), Mesh::sphere_lods(&mut k, 24, 16, 3).unwrap()];
     let cfg = RenderConfig { validation, out_dir: out, vsync };
     // the mesh table: Mesh assets 0.. in the fabric (spec 07 §7)
-    se_render::store_meshes(rt.fabric_mut(), &meshes, &[]).unwrap_or_else(|e| panic!("{e}"));
+    se_render::store_meshes(rt.fabric_mut(), &mut k, &meshes, &[]).unwrap_or_else(|e| panic!("{e}"));
     let mut r = Renderer::new(target, rt.fabric(), &cfg).unwrap_or_else(|e| panic!("{e}"));
     r.stats = stats;
 

@@ -18,6 +18,6 @@ pub use assets::{
     update_texture,
 };
 pub use gpu::validation_counts;
-pub use mesh::{Mesh, Vertex};
+pub use mesh::{Mesh, Vertex, kernel_files};
 pub use mirror::{Mirror, UploadStats};
 pub use renderer::{Camera, Culling, FrameReport, GpuStats, MAX_TEXTURES, Probe, RenderConfig, Renderer, Target, view_projection};
