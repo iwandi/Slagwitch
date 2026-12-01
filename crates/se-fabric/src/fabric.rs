@@ -1960,13 +1960,19 @@ impl Fabric {
 
     /// Uploads a blob of asset type `c` (whole elements in C layout) and returns its id.
     pub fn add_asset(&mut self, c: u32, bytes: &[u8]) -> Result<u32, FabricError> {
+        self.add_asset_parts(c, &[bytes])
+    }
+
+    /// [`Fabric::add_asset`] of the concatenation of `parts` (e.g. a kernel output's chunks),
+    /// copied once into the blob.
+    pub fn add_asset_parts(&mut self, c: u32, parts: &[&[u8]]) -> Result<u32, FabricError> {
         self.check_asset(c)?;
-        if !bytes.len().is_multiple_of(self.asset_stride(c)) {
+        if !parts.iter().map(|p| p.len()).sum::<usize>().is_multiple_of(self.asset_stride(c)) {
             return Err(FabricError::AssetSize);
         }
         let n = self.asset_count(c);
         let ix = self.asset_index_for(c, n + 1)?;
-        let e = self.place_asset(c, ix, bytes)?;
+        let e = self.place_asset_parts(c, ix, parts)?;
         self.set_asset_entry(ix, n, e);
         self.hdr_mut(ix).count = n + 1;
         self.touch_stream(c);
@@ -1985,7 +1991,7 @@ impl Fabric {
         }
         let ix = self.asset_ix(c);
         let old = self.asset_entry(ix, id);
-        let e = self.place_asset(c, ix, bytes)?;
+        let e = self.place_asset_parts(c, ix, &[bytes])?;
         self.set_asset_entry(ix, id, e);
         if old[3] & ASSET_OWN != 0 {
             self.arena.free(BlockRef(old[0]));
@@ -2029,14 +2035,22 @@ impl Fabric {
     }
 
     /// Copies `bytes` into a slab or a block of their own: the blob's index entry.
-    fn place_asset(&mut self, c: u32, ix: BlockRef, bytes: &[u8]) -> Result<[u32; 4], FabricError> {
-        let n = (bytes.len() / self.asset_stride(c)) as u32;
+    fn place_asset_parts(&mut self, c: u32, ix: BlockRef, parts: &[&[u8]]) -> Result<[u32; 4], FabricError> {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        let n = (len / self.asset_stride(c)) as u32;
         if n == 0 {
             return Ok([0, 0, 0, 0]);
         }
-        if bytes.len() <= ASSET_SLAB_MAX {
+        let copy = |dst: *mut u8| {
+            let mut at = 0;
+            for p in parts {
+                unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), dst.add(at), p.len()) };
+                at += p.len();
+            }
+        };
+        if len <= ASSET_SLAB_MAX {
             let (mut slab, mut at) = (BlockRef(self.ix_aux(ix, 0)), (self.ix_aux(ix, 1) as usize).next_multiple_of(ASSET_ALIGN));
-            if slab.0 == 0 || at + bytes.len() > 1 << ASSET_SLAB_ORDER {
+            if slab.0 == 0 || at + len > 1 << ASSET_SLAB_ORDER {
                 let nb = self.arena.alloc(ASSET_SLAB_ORDER, Kind::Asset)?;
                 let h = self.hdr_mut(nb);
                 h.stream_id = c;
@@ -2045,19 +2059,19 @@ impl Fabric {
                 at = 64;
                 self.set_ix_aux(ix, 0, slab.0);
             }
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.arena.ptr(slab).add(at), bytes.len()) };
-            self.set_ix_aux(ix, 1, (at + bytes.len()) as u32);
-            let total = self.ix_aux(ix, 3) + bytes.len() as u32;
+            copy(unsafe { self.arena.ptr(slab).add(at) });
+            self.set_ix_aux(ix, 1, (at + len) as u32);
+            let total = self.ix_aux(ix, 3) + len as u32;
             self.set_ix_aux(ix, 3, total);
             return Ok([slab.0, at as u32, n, 0]);
         }
-        let order = order_for(64 + bytes.len(), self.arena.min_order());
+        let order = order_for(64 + len, self.arena.min_order());
         if order > self.arena.max_order() {
             return Err(FabricError::AssetTooLarge);
         }
         let b = self.arena.alloc(order, Kind::Asset)?;
         self.hdr_mut(b).stream_id = c;
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.arena.ptr(b).add(64), bytes.len()) };
+        copy(unsafe { self.arena.ptr(b).add(64) });
         Ok([b.0, 64, n, ASSET_OWN])
     }
 
@@ -2076,7 +2090,7 @@ impl Fabric {
             }
             // the old slabs stay allocated until every blob moved
             let src = unsafe { core::slice::from_raw_parts(self.arena.ptr(BlockRef(e[0])).add(e[1] as usize), e[2] as usize * stride) };
-            let e2 = self.place_asset(c, ix, src)?;
+            let e2 = self.place_asset_parts(c, ix, &[src])?;
             self.set_asset_entry(ix, id, e2);
         }
         self.free_chain(old);

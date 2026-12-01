@@ -11,17 +11,20 @@ import nav_lib;
 
 // cost: per cell (row-major), < 0 blocked. The NavMesh record's blob ids are the host's (it
 // stores the blobs); `rects` holds every polygon's cells (x0, row0, x1, row1), exclusive ends.
+// The cell table and the rectangles are flat (random access); polygons and links grow in chunks.
 [Kernel("nav_build")]
-uint nav_build(NavGrid g, In<float> cost, Out<NavMesh> mesh, Out<NavPoly> polys, Out<NavLink> links, Out<NavCell> cells, Out<float> areas,
-               Scratch<uint4> rects)
+uint nav_build(NavGrid g, In<float> cost, Out<NavMesh> mesh, Out<NavPoly> polys, Out<NavLink> links, Flat<NavCell> cells, Out<float> areas,
+               Flat<uint4> rects)
 {
     uint w = g.w, h = g.h;
     if (cost.count() != w * h)
         return NAV_ERR_GRID;
     if (!cells.resize(w * h))
         return 0u;
+    // the cell table: flat (random access)
+    Flat<NavCell> C = cells;
     for (uint i = 0u; i < w * h; ++i)
-        cells[i] = { NAV_NONE };
+        C[i] = { NAV_NONE };
     float2 origin = float2(-0.5 * float(w) * g.cell, -0.5 * float(h) * g.cell);
     float s = g.cell;
     for (uint r = 0u; r < h; ++r)
@@ -29,18 +32,18 @@ uint nav_build(NavGrid g, In<float> cost, Out<NavMesh> mesh, Out<NavPoly> polys,
         for (uint x = 0u; x < w; ++x)
         {
             float c = cost[r * w + x];
-            if (c < 0.0 || cells[r * w + x].poly != NAV_NONE)
+            if (c < 0.0 || C[r * w + x].poly != NAV_NONE)
                 continue;
             // grow right, then down while the whole row segment matches
             uint x1 = x + 1u;
-            while (x1 < w && cost[r * w + x1] == c && cells[r * w + x1].poly == NAV_NONE)
+            while (x1 < w && cost[r * w + x1] == c && C[r * w + x1].poly == NAV_NONE)
                 x1 += 1u;
             uint r1 = r + 1u;
             while (r1 < h)
             {
                 bool same = true;
                 for (uint xx = x; xx < x1 && same; ++xx)
-                    same = cost[r1 * w + xx] == c && cells[r1 * w + xx].poly == NAV_NONE;
+                    same = cost[r1 * w + xx] == c && C[r1 * w + xx].poly == NAV_NONE;
                 if (!same)
                     break;
                 r1 += 1u;
@@ -48,7 +51,7 @@ uint nav_build(NavGrid g, In<float> cost, Out<NavMesh> mesh, Out<NavPoly> polys,
             uint id = rects.push(uint4(x, r, x1, r1));
             for (uint rr = r; rr < r1; ++rr)
                 for (uint xx = x; xx < x1; ++xx)
-                    cells[rr * w + xx] = { id };
+                    C[rr * w + xx] = { id };
             NavPoly p;
             p.rect = float4(origin.x + float(x) * s, origin.y + float(r) * s, origin.x + float(x1) * s, origin.y + float(r1) * s);
             p.cost = c;
@@ -65,16 +68,18 @@ uint nav_build(NavGrid g, In<float> cost, Out<NavMesh> mesh, Out<NavPoly> polys,
     if (!polys.ok() || !rects.ok())
         return 0u;
     // links: rectangles sharing an edge
+    View<NavPoly> PV = polys.view();
+    Flat<uint4> RV = rects;
     for (uint i = 0u; i < n; ++i)
     {
-        NavPoly p = polys[i];
+        NavPoly p = PV[i];
         p.first = links.count();
-        uint4 a = rects[i];
+        uint4 a = RV[i];
         for (uint j = 0u; j < n; ++j)
         {
             if (i == j)
                 continue;
-            uint4 b = rects[j];
+            uint4 b = RV[j];
             uint lo_r = max(a.y, b.y), hi_r = min(a.w, b.w);
             uint lo_x = max(a.x, b.x), hi_x = min(a.z, b.z);
             NavLink l;
@@ -95,7 +100,7 @@ uint nav_build(NavGrid g, In<float> cost, Out<NavMesh> mesh, Out<NavPoly> polys,
             }
         }
         p.count = links.count() - p.first;
-        polys[i] = p;
+        PV[i] = p;
     }
     NavMesh m;
     m.polys = 0u;

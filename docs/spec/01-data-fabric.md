@@ -189,6 +189,8 @@ Blocks link through `next`/`prev` for:
 
 Chains are always made of BlockRefs, never pointers.
 
+**Block linking for kernel outputs and asset blobs (planned, spec 15 §2.1).** Kernels already work in 64 KiB chunks from an arena of this allocator, linked through a chunk table per array; their outputs are copied into asset blobs once (`add_asset_parts`). The next step is the fabric adopting such chains as blobs: an asset index entry pointing to a chunk table instead of one contiguous run, `Asset<T>` (CPU and GPU mirror) reading element i through it (chunk `i >> shift`, slot `i & mask`, or `base + i * stride` when the chunks are consecutive), and LookupN lists growing by continuation chunks instead of rebuilding their block.
+
 ## 7. Concurrency and change tracking
 
 - **Column writes** during a stage need no lock. Safety comes from the schedule (03-glue §4). The unit of exclusive access is `(stream, block, column)`, i.e. field level by default (D10). `Pipeline.write_granularity: Component` coarsens it to `(stream, block)`.

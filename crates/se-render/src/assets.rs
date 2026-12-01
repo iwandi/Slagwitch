@@ -246,18 +246,20 @@ fn store_level(f: &mut Fabric, k: &mut KernelLib, t: &AssetTypes, m: &Mesh) -> R
     if !m.indices.len().is_multiple_of(3) || m.indices.iter().any(|&i| i as usize >= m.vertices.len()) {
         return Err("mesh indices are not triangles over its vertices".into());
     }
-    // the kernel's outputs go into the fabric without an intermediate copy
+    // the kernel's output chunks go into the fabric blobs directly (one copy each)
     let out = k.call("meshlet_build")?.input("vertices", &m.vertices)?.input("indices", &m.indices)?.run()?;
-    let (meshlets, groups) = (out.slice::<Meshlet>("meshlets")?, out.slice::<Group>("groups")?);
+    let parts = |f: &mut Fabric, ty: u32, name: &str| -> Result<u32, String> {
+        f.add_asset_parts(ty, &out.chunks(name)?).map_err(|e| format!("storing a mesh asset: {e:?}"))
+    };
     Ok(MeshRecord {
-        sphere: out.slice::<[f32; 4]>("sphere")?.first().copied().ok_or("meshlet_build wrote no sphere")?,
+        sphere: out.get::<[f32; 4]>("sphere")?.first().copied().ok_or("meshlet_build wrote no sphere")?,
         vertices: add(f, t.vertex, bytes(&m.vertices))?,
-        meshlets: add(f, t.meshlet, bytes(meshlets))?,
-        meshlet_vertices: add(f, t.meshlet_vertex, bytes(out.slice::<u32>("meshlet_vertices")?))?,
-        meshlet_triangles: add(f, t.meshlet_triangle, bytes(out.slice::<u32>("meshlet_triangles")?))?,
-        groups: add(f, t.group, bytes(groups))?,
-        group_count: groups.len() as u32,
-        meshlet_count: meshlets.len() as u32,
+        meshlets: parts(f, t.meshlet, "meshlets")?,
+        meshlet_vertices: parts(f, t.meshlet_vertex, "meshlet_vertices")?,
+        meshlet_triangles: parts(f, t.meshlet_triangle, "meshlet_triangles")?,
+        groups: parts(f, t.group, "groups")?,
+        group_count: out.len("groups")? as u32,
+        meshlet_count: out.len("meshlets")? as u32,
         lod_first: 0,
         lod_count: 0,
         material: NONE,

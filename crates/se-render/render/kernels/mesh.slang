@@ -8,7 +8,8 @@
 //   mesh_extrude      a prism over polygons with holes: caps (triangulated) and sides
 //   meshlet_build     greedy meshlets (<= 64 vertices, <= 124 triangles) with bounding spheres
 //                     and normal cones, groups of 32, the mesh's bounding sphere
-// Polygons travel as one point array and the end offset of every polygon.
+// Polygons travel as one point array and the end offset of every polygon. Meshes and the polygon
+// work use flat arrays (random access); the meshlet outputs grow in chunks.
 import fabric;
 import schema;
 import kernel;
@@ -37,7 +38,7 @@ float3 mesh_norm(float3 a)
 float3 mesh_cross(float3 a, float3 b) { return float3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
 float mesh_dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-uint mesh_vertex(Out<MeshVertex> v, float3 pos, float3 n)
+uint mesh_vertex(Flat<MeshVertex> v, float3 pos, float3 n)
 {
     MeshVertex x;
     x.pos = pos;
@@ -47,7 +48,7 @@ uint mesh_vertex(Out<MeshVertex> v, float3 pos, float3 n)
     return v.push(x);
 }
 
-void mesh_tri(Out<uint> idx, uint a, uint b, uint c)
+void mesh_tri(Flat<uint> idx, uint a, uint b, uint c)
 {
     idx.push(a);
     idx.push(b);
@@ -55,7 +56,7 @@ void mesh_tri(Out<uint> idx, uint a, uint b, uint c)
 }
 
 // Orients every triangle from `first` on so its geometric normal agrees with its vertex normals.
-void mesh_fix_winding(Out<MeshVertex> v, Out<uint> idx, uint first)
+void mesh_fix_winding(Flat<MeshVertex> v, Flat<uint> idx, uint first)
 {
     for (uint t = first; t + 2u < idx.count(); t += 3u)
     {
@@ -72,7 +73,7 @@ void mesh_fix_winding(Out<MeshVertex> v, Out<uint> idx, uint first)
 }
 
 // Scales positions by s and normals by 1 / s (renormalized).
-void mesh_scale(Out<MeshVertex> v, uint first, float3 s)
+void mesh_scale(Flat<MeshVertex> v, uint first, float3 s)
 {
     for (uint i = first; i < v.count(); ++i)
     {
@@ -84,7 +85,7 @@ void mesh_scale(Out<MeshVertex> v, uint first, float3 s)
 }
 
 // The triangle (a, b, c) of vertices in `v`, turned so its normal points along `out`.
-void mesh_oriented(Out<MeshVertex> v, Out<uint> idx, uint a, uint b, uint c, float3 out)
+void mesh_oriented(Flat<MeshVertex> v, Flat<uint> idx, uint a, uint b, uint c, float3 out)
 {
     float3 pa = v[a].pos, pb = v[b].pos, pc = v[c].pos;
     if (mesh_dot(mesh_cross(pb - pa, pc - pa), out) < 0.0)
@@ -97,7 +98,7 @@ void mesh_oriented(Out<MeshVertex> v, Out<uint> idx, uint a, uint b, uint c, flo
 // A box of `size` (the unit cube scaled: 24 vertices, flat normals); size.x < 0: the unit cube
 // unscaled.
 [Kernel("mesh_box")]
-void mesh_box(float3 size, Out<MeshVertex> vertices, Out<uint> indices)
+void mesh_box(float3 size, Flat<MeshVertex> vertices, Flat<uint> indices)
 {
     float3 fn[6] = { float3(1.0, 0.0, 0.0), float3(-1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, -1.0, 0.0), float3(0.0, 0.0, 1.0),
                      float3(0.0, 0.0, -1.0) };
@@ -123,7 +124,7 @@ void mesh_box(float3 size, Out<MeshVertex> vertices, Out<uint> indices)
 // (rings 0xFFFFFFFF: segments / 2), at least 6 x 4; each coarser `level` halves them (again at
 // least 6 x 4).
 [Kernel("mesh_sphere")]
-void mesh_sphere(float radius, uint segments, uint rings, uint level, Out<MeshVertex> vertices, Out<uint> indices)
+void mesh_sphere(float radius, uint segments, uint rings, uint level, Flat<MeshVertex> vertices, Flat<uint> indices)
 {
     uint s = max(segments, 6u);
     uint r = max(rings == MESH_NONE ? s / 2u : rings, 4u);
@@ -163,7 +164,7 @@ void mesh_sphere(float radius, uint segments, uint rings, uint level, Out<MeshVe
 // counts the rings of the full sphere (even); 0: from the segments (at least 6), as generated
 // meshes use it.
 [Kernel("mesh_capsule")]
-void mesh_capsule(float radius, float half_height, uint segments, uint rings, Out<MeshVertex> vertices, Out<uint> indices)
+void mesh_capsule(float radius, float half_height, uint segments, uint rings, Flat<MeshVertex> vertices, Flat<uint> indices)
 {
     uint s = segments;
     if (rings == 0u)
@@ -204,7 +205,7 @@ void mesh_capsule(float radius, float half_height, uint segments, uint rings, Ou
 
 // A plane of `size` (x, z) facing +Y, n x n cells; size.x < 0: side 1 unscaled.
 [Kernel("mesh_plane")]
-void mesh_plane(uint n, float2 size, Out<MeshVertex> vertices, Out<uint> indices)
+void mesh_plane(uint n, float2 size, Flat<MeshVertex> vertices, Flat<uint> indices)
 {
     for (uint z = 0u; z <= n; ++z)
         for (uint x = 0u; x <= n; ++x)
@@ -227,7 +228,7 @@ void mesh_plane(uint n, float2 size, Out<MeshVertex> vertices, Out<uint> indices
 // A flat-shaded convex mesh from triangles over `points` (counter-clockwise seen from outside),
 // e.g. a physics hull.
 [Kernel("mesh_convex")]
-void mesh_convex(In<float3> points, In<uint3> triangles, Out<MeshVertex> vertices, Out<uint> indices)
+void mesh_convex(In<float3> points, In<uint3> triangles, Flat<MeshVertex> vertices, Flat<uint> indices)
 {
     for (uint t = 0u; t < triangles.count(); ++t)
     {
@@ -248,8 +249,8 @@ void mesh_convex(In<float3> points, In<uint3> triangles, Out<MeshVertex> vertice
 // A box of half extents `half` with edges rounded by `radius` (`segments` per quarter).
 // `axis`: scratch for the grid positions along one axis.
 [Kernel("mesh_rounded_box")]
-void mesh_rounded_box(float3 size, float radius, uint segments, Out<MeshVertex> vertices, Out<uint> indices, Scratch<float> axu,
-                      Scratch<float> axv)
+void mesh_rounded_box(float3 size, float radius, uint segments, Flat<MeshVertex> vertices, Flat<uint> indices, Flat<float> axu,
+                      Flat<float> axv)
 {
     float3 half = size * 0.5;
     float r = max(min(min(min(radius, half.x), half.y), half.z), 0.0);
@@ -306,7 +307,7 @@ void mesh_rounded_box(float3 size, float radius, uint segments, Out<MeshVertex> 
 
 // Grid positions along one axis of a rounded box: the rounded band at each end, one span between
 // (nearly equal neighbors merged).
-void mesh_axis(Out<float> out, float h, float r, uint s)
+void mesh_axis(Flat<float> out, float h, float r, uint s)
 {
     out.clear();
     for (uint k = 0u; k <= s; ++k)
@@ -314,7 +315,7 @@ void mesh_axis(Out<float> out, float h, float r, uint s)
     for (uint k = 0u; k <= s; ++k)
         mesh_axis_push(out, h - r + r * float(k) / float(s));
 }
-void mesh_axis_push(Out<float> out, float x)
+void mesh_axis_push(Flat<float> out, float x)
 {
     if (out.count() > 0u && abs(x - out[out.count() - 1u]) < 1e-7)
         return;
@@ -323,7 +324,7 @@ void mesh_axis_push(Out<float> out, float x)
 
 // A profile (radius, height) revolved about Y: faceted along the profile, smooth around.
 [Kernel("mesh_lathe")]
-void mesh_lathe(uint segments, In<float2> profile, Out<MeshVertex> vertices, Out<uint> indices)
+void mesh_lathe(uint segments, In<float2> profile, Flat<MeshVertex> vertices, Flat<uint> indices)
 {
     uint seg = max(segments, 3u);
     for (uint k = 0u; k + 1u < profile.count(); ++k)
@@ -496,7 +497,25 @@ struct Poly
     uint count() { return end - first; }
 };
 
-float mesh_area(Out<float2> p, Poly q)
+// Room for the polygon work over `np` points in `n` polygons: every list is bounded by the points
+// plus two per hole (bridges). Asks for all of it before answering, so one restart makes room.
+bool mesh_room(uint np, uint n, Flat<float2> pp, Flat<uint> pends, Flat<float2> points, Flat<uint3> tris, Flat<uint> depth, Flat<uint> holes,
+               Flat<float2> outer, Flat<float2> tmp, Flat<uint> idx)
+{
+    uint m = np + 2u * n + 4u;
+    bool room = pp.reserve(np);
+    room = pends.reserve(n) && room;
+    room = points.reserve(m) && room;
+    room = tris.reserve(m) && room;
+    room = depth.reserve(n) && room;
+    room = holes.reserve(n) && room;
+    room = outer.reserve(m) && room;
+    room = tmp.reserve(m) && room;
+    room = idx.reserve(m) && room;
+    return room;
+}
+
+float mesh_area(Flat<float2> p, Poly q)
 {
     float s = 0.0;
     uint n = q.count();
@@ -508,7 +527,7 @@ float mesh_area(Out<float2> p, Poly q)
     return s * 0.5;
 }
 
-bool mesh_point_in(float2 pt, Out<float2> p, Poly q)
+bool mesh_point_in(float2 pt, Flat<float2> p, Poly q)
 {
     bool inside = false;
     uint n = q.count();
@@ -523,7 +542,7 @@ bool mesh_point_in(float2 pt, Out<float2> p, Poly q)
     return inside;
 }
 
-void mesh_reverse(Out<float2> p, Poly q)
+void mesh_reverse(Flat<float2> p, Poly q)
 {
     uint n = q.count();
     for (uint i = 0u; i < n / 2u; ++i)
@@ -537,7 +556,7 @@ void mesh_reverse(Out<float2> p, Poly q)
 // Copies the polygons of `src` / `ends` that are usable (3 points or more, non-zero area) into
 // `dst` / `dends`, points moved to ((x + shift) * scale, y * scale) when `move`; with `orient`,
 // outlines counter-clockwise and holes clockwise by nesting. False: not yet room.
-bool mesh_polys(In<float2> src, In<uint> ends, Out<float2> dst, Out<uint> dends, bool orient, bool move, float shift, float scale)
+bool mesh_polys(In<float2> src, In<uint> ends, Flat<float2> dst, Flat<uint> dends, bool orient, bool move, float shift, float scale)
 {
     dst.clear();
     dends.clear();
@@ -582,7 +601,7 @@ bool mesh_polys(In<float2> src, In<uint> ends, Out<float2> dst, Out<uint> dends,
 
 // Merges hole `hole` (in `pts`, clockwise) into the outer polygon `outer` (counter-clockwise),
 // through a bridge from the hole's rightmost vertex to a visible outer vertex (Eberly).
-void mesh_bridge(Out<float2> outer, Out<float2> pts, Poly hole, Out<float2> tmp)
+void mesh_bridge(Flat<float2> outer, Flat<float2> pts, Poly hole, Flat<float2> tmp)
 {
     uint hn = hole.count();
     uint m = 0u;
@@ -677,17 +696,18 @@ void mesh_bridge(Out<float2> outer, Out<float2> pts, Poly hole, Out<float2> tmp)
 
 // Ear clipping of the simple counter-clockwise polygon `poly` (bridged holes allowed); triangles
 // with indices offset by `base`.
-void mesh_ear_clip(Out<float2> poly, Out<uint3> tris, uint base, Out<uint> idx)
+void mesh_ear_clip(Flat<float2> poly, Flat<uint3> tris, uint base, Flat<uint> idx)
 {
     uint np = poly.count();
-    idx.clear();
+    if (!idx.resize(np))
+        return;
     for (uint i = 0u; i < np; ++i)
-        idx.push(i);
+        idx[i] = i;
+    uint n = np;
     uint guard = 0u;
-    while (idx.count() > 3u && guard < 4u * np * np + 16u)
+    while (n > 3u && guard < 4u * np * np + 16u)
     {
         guard += 1u;
-        uint n = idx.count();
         bool clipped = false;
         for (uint i = 0u; i < n; ++i)
         {
@@ -705,9 +725,8 @@ void mesh_ear_clip(Out<float2> poly, Out<uint3> tris, uint base, Out<uint> idx)
             if (!blocked)
             {
                 tris.push(uint3(ia, ib, ic) + base);
-                for (uint j = i; j + 1u < n; ++j)
-                    idx[j] = idx[j + 1u];
-                idx.resize(n - 1u);
+                idx.remove(i);
+                n -= 1u;
                 clipped = true;
                 break;
             }
@@ -726,16 +745,16 @@ void mesh_ear_clip(Out<float2> poly, Out<uint3> tris, uint base, Out<uint> idx)
                     k = i;
                 }
             }
-            for (uint j = k; j + 1u < n; ++j)
-                idx[j] = idx[j + 1u];
-            idx.resize(n - 1u);
+            idx.remove(k);
+            n -= 1u;
         }
     }
-    if (idx.count() == 3u && mesh_cross2(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0.0)
+    idx.resize(n);
+    if (n == 3u && mesh_cross2(poly[idx[0]], poly[idx[1]], poly[idx[2]]) > 0.0)
         tris.push(uint3(idx[0], idx[1], idx[2]) + base);
 }
 
-float mesh_max_x(Out<float2> p, Poly q)
+float mesh_max_x(Flat<float2> p, Poly q)
 {
     float m = -MESH_FLT_MAX;
     for (uint i = q.first; i < q.end; ++i)
@@ -746,8 +765,8 @@ float mesh_max_x(Out<float2> p, Poly q)
 // Triangulates the usable polygons of `pp` / `ends` (outlines and holes by nesting: even depth
 // outline, odd hole, whatever their winding) into `points` and counter-clockwise `tris`. The
 // rest is working memory. False: not yet room.
-bool mesh_triangulate_polys(Out<float2> pp, Out<uint> ends, Out<float2> points, Out<uint3> tris, Out<uint> depth, Out<uint> holes,
-                            Out<float2> outer, Out<float2> tmp, Out<uint> idx)
+bool mesh_triangulate_polys(Flat<float2> pp, Flat<uint> ends, Flat<float2> points, Flat<uint3> tris, Flat<uint> depth, Flat<uint> holes,
+                            Flat<float2> outer, Flat<float2> tmp, Flat<uint> idx)
 {
     uint np = ends.count();
     if (!depth.resize(np) || !holes.reserve(np))
@@ -818,9 +837,11 @@ bool mesh_triangulate_polys(Out<float2> pp, Out<uint> ends, Out<float2> points, 
 
 // Polygons (outlines and holes by nesting) to counter-clockwise triangles over `points`.
 [Kernel("mesh_triangulate")]
-void mesh_triangulate(In<float2> polys, In<uint> ends, Out<float2> points, Out<uint3> triangles, Scratch<float2> pp, Scratch<uint> pends,
-                      Scratch<uint> depth, Scratch<uint> holes, Scratch<float2> outer, Scratch<float2> tmp, Scratch<uint> idx)
+void mesh_triangulate(In<float2> polys, In<uint> ends, Flat<float2> points, Flat<uint3> triangles, Flat<float2> pp, Flat<uint> pends,
+                      Flat<uint> depth, Flat<uint> holes, Flat<float2> outer, Flat<float2> tmp, Flat<uint> idx)
 {
+    if (!mesh_room(polys.count(), ends.count(), pp, pends, points, triangles, depth, holes, outer, tmp, idx))
+        return;
     if (!mesh_polys(polys, ends, pp, pends, false, false, 0.0, 1.0))
         return;
     mesh_triangulate_polys(pp, pends, points, triangles, depth, holes, outer, tmp, idx);
@@ -844,10 +865,12 @@ float3 mesh_to3(ExtrudeGen g, float u, float v, float w) { return g.axes == EXTR
 // A prism over polygons (outlines and holes) in a plane: caps at w = +-height / 2 (one cap at
 // w = 0 for height 0) and sides.
 [Kernel("mesh_extrude")]
-void mesh_extrude(ExtrudeGen g, In<float2> polys, In<uint> ends, Out<MeshVertex> vertices, Out<uint> indices, Scratch<float2> pp,
-                  Scratch<uint> pends, Scratch<float2> points, Scratch<uint3> tris, Scratch<uint> depth, Scratch<uint> holes,
-                  Scratch<float2> outer, Scratch<float2> tmp, Scratch<uint> idx)
+void mesh_extrude(ExtrudeGen g, In<float2> polys, In<uint> ends, Flat<MeshVertex> vertices, Flat<uint> indices, Flat<float2> pp,
+                  Flat<uint> pends, Flat<float2> points, Flat<uint3> tris, Flat<uint> depth, Flat<uint> holes,
+                  Flat<float2> outer, Flat<float2> tmp, Flat<uint> idx)
 {
+    if (!mesh_room(polys.count(), ends.count(), pp, pends, points, tris, depth, holes, outer, tmp, idx))
+        return;
     // text: aligned and scaled first; outlines counter-clockwise, holes clockwise (by nesting):
     // the material is on the left
     float shift = g.align == 1u ? -0.5 * g.advance : g.align == 2u ? -g.advance : 0.0;
@@ -907,7 +930,7 @@ void mesh_extrude(ExtrudeGen g, In<float2> polys, In<uint> ends, Out<MeshVertex>
 }
 
 // Away from the material: the right of edge i (dy, -dx), mapped to 3D.
-float3 mesh_edge_n(ExtrudeGen g, Out<float2> pp, Poly p, uint i, float3 o)
+float3 mesh_edge_n(ExtrudeGen g, Flat<float2> pp, Poly p, uint i, float3 o)
 {
     uint n = p.count();
     float2 a = pp[p.first + i], b = pp[p.first + (i + 1u) % n];
@@ -931,118 +954,185 @@ float4 mesh_sphere_of<let N : int>(float3 pts[N], uint n)
     return float4(c, sqrt(r));
 }
 
-// Greedy meshlets in index order. `local`: per mesh vertex its index in the open meshlet.
-[Kernel("meshlet_build")]
-void meshlet_build(In<MeshVertex> vertices, In<uint> indices, Out<Meshlet> meshlets, Out<uint> meshlet_vertices, Out<uint> meshlet_triangles,
-                   Out<MeshGroup> groups, Out<float4> sphere, Scratch<uint> local)
+// Where meshlet_build is (resumable: it continues here after KERNEL_MORE).
+struct MeshletState
 {
-    uint nv = vertices.count();
-    if (!local.resize(nv))
-        return;
-    float3 lo = float3(MESH_FLT_MAX), hi = float3(-MESH_FLT_MAX);
-    for (uint i = 0u; i < nv; ++i)
-    {
-        local[i] = MESH_NONE;
-        lo = min(lo, vertices[i].pos);
-        hi = max(hi, vertices[i].pos);
-    }
-    float3 mc = float3((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5);
-    float mr = 0.0;
-    for (uint i = 0u; i < nv; ++i)
-        mr = max(mr, mesh_dot(vertices[i].pos - mc, vertices[i].pos - mc));
-    sphere.push(float4(mc, sqrt(mr)));
-
+    uint phase; // 0: start, 1: meshlets, 2: groups, 3: done
+    uint t;     // the next triangle
+    uint vn;    // the open meshlet's vertices and triangles
+    uint tn;
     uint verts[MESHLET_VERTICES];
     uint3 tris[MESHLET_TRIANGLES];
-    uint vn = 0u, tn = 0u;
+};
+
+// Greedy meshlets in index order. `local` (flat): per mesh vertex its index in the open meshlet.
+// Resumable: a meshlet is written whole or not at all; when its outputs cannot take more chunks
+// the kernel returns KERNEL_MORE and continues with the same triangle.
+[Kernel("meshlet_build")]
+uint meshlet_build(In<MeshVertex> vertices, In<uint> indices, Out<Meshlet> meshlets, Out<uint> meshlet_vertices, Out<uint> meshlet_triangles,
+                   Out<MeshGroup> groups, Out<float4> sphere, Flat<uint> local, State<MeshletState> state)
+{
+    MeshletState st = state.get();
+    uint nv = vertices.count();
     uint nt = indices.count() / 3u;
-    for (uint t = 0u; t <= nt; ++t)
+    if (st.phase == 0u)
     {
-        uint3 tr = t < nt ? uint3(indices[3u * t], indices[3u * t + 1u], indices[3u * t + 2u]) : uint3(0u);
-        uint fresh = 0u;
-        if (t < nt)
+        if (!local.resize(nv) || !sphere.reserve(1u))
         {
-            fresh += local[tr.x] == MESH_NONE ? 1u : 0u;
-            fresh += local[tr.y] == MESH_NONE && tr.y != tr.x ? 1u : 0u;
-            fresh += local[tr.z] == MESH_NONE && tr.z != tr.x && tr.z != tr.y ? 1u : 0u;
+            state.set(st);
+            return KERNEL_MORE;
         }
-        if ((t == nt || vn + fresh > MESHLET_VERTICES || tn + 1u > MESHLET_TRIANGLES) && tn > 0u)
+        Flat<uint> L0 = local;
+        float3 lo = float3(MESH_FLT_MAX), hi = float3(-MESH_FLT_MAX);
+        for (uint i = 0u; i < nv; ++i)
         {
-            // flush: bounds, normal cone (average face normal, cutoff from the widest deviation)
-            float3 pts[MESHLET_VERTICES];
-            for (uint i = 0u; i < vn; ++i)
-                pts[i] = vertices[verts[i]].pos;
-            float4 s = mesh_sphere_of(pts, vn);
-            float3 axis = float3(0.0);
-            for (uint i = 0u; i < tn; ++i)
-            {
-                float3 a = pts[tris[i].x], b = pts[tris[i].y], c = pts[tris[i].z];
-                axis += mesh_norm0(mesh_cross(b - a, c - a));
-            }
-            axis = mesh_norm0(axis);
-            float mindp = 1.0;
-            for (uint i = 0u; i < tn; ++i)
-            {
-                float3 a = pts[tris[i].x], b = pts[tris[i].y], c = pts[tris[i].z];
-                mindp = min(mindp, mesh_dot(mesh_norm0(mesh_cross(b - a, c - a)), axis));
-            }
-            Meshlet m;
-            m.sphere = s;
-            m.cone = mindp <= 0.0 || all(axis == float3(0.0)) ? float4(0.0, 0.0, 0.0, 1.0) : float4(axis, sqrt(1.0 - mindp * mindp));
-            m.vertex_offset = meshlet_vertices.count();
-            m.triangle_offset = meshlet_triangles.count();
-            m.vertex_count = vn;
-            m.triangle_count = tn;
-            meshlets.push(m);
-            for (uint i = 0u; i < vn; ++i)
-            {
-                meshlet_vertices.push(verts[i]);
-                local[verts[i]] = MESH_NONE;
-            }
-            for (uint i = 0u; i < tn; ++i)
-                meshlet_triangles.push(tris[i].x | tris[i].y << 8 | tris[i].z << 16);
-            vn = 0u;
-            tn = 0u;
+            L0[i] = MESH_NONE;
+            lo = min(lo, vertices[i].pos);
+            hi = max(hi, vertices[i].pos);
         }
-        if (t == nt)
-            break;
-        uint3 lt;
-        for (uint k = 0u; k < 3u; ++k)
-        {
-            uint v = tr[k];
-            if (local[v] == MESH_NONE)
-            {
-                local[v] = vn;
-                verts[vn] = v;
-                vn += 1u;
-            }
-            lt[k] = local[v];
-        }
-        tris[tn] = lt;
-        tn += 1u;
+        float3 mc = float3((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5);
+        float mr = 0.0;
+        for (uint i = 0u; i < nv; ++i)
+            mr = max(mr, mesh_dot(vertices[i].pos - mc, vertices[i].pos - mc));
+        sphere.push(float4(mc, sqrt(mr)));
+        st.phase = 1u;
     }
-    if (!meshlets.ok())
-        return;
-    // groups of consecutive meshlets (the greedy order keeps them local), bounded by a sphere
-    // around their meshlets' spheres
-    uint nm = meshlets.count();
-    for (uint first = 0u; first < nm; first += MESH_GROUP_MESHLETS)
+    if (st.phase == 1u)
     {
-        uint cnt = min(MESH_GROUP_MESHLETS, nm - first);
-        float3 c[MESH_GROUP_MESHLETS];
-        for (uint i = 0u; i < cnt; ++i)
-            c[i] = meshlets[first + i].sphere.xyz;
-        float4 gs = mesh_sphere_of(c, cnt);
-        float r = 0.0;
-        for (uint i = 0u; i < cnt; ++i)
+        // the vertex map flat (random access), the outputs through writers (block-wise appends)
+        Flat<uint> L = local;
+        Writer<Meshlet> wm = meshlets.writer();
+        Writer<uint> wv = meshlet_vertices.writer();
+        Writer<uint> wt = meshlet_triangles.writer();
+        // the open meshlet in locals (registers and a small stack array), saved only on return
+        uint vn = st.vn, tn = st.tn;
+        uint verts[MESHLET_VERTICES];
+        uint3 tris[MESHLET_TRIANGLES];
+        for (uint i = 0u; i < vn; ++i)
+            verts[i] = st.verts[i];
+        for (uint i = 0u; i < tn; ++i)
+            tris[i] = st.tris[i];
+        for (uint t = st.t; t <= nt; ++t)
         {
-            float4 s = meshlets[first + i].sphere;
-            r = max(r, sqrt(mesh_dot(s.xyz - gs.xyz, s.xyz - gs.xyz)) + s.w);
+            uint3 tr = t < nt ? uint3(indices[3u * t], indices[3u * t + 1u], indices[3u * t + 2u]) : uint3(0u);
+            uint fresh = 0u;
+            if (t < nt)
+            {
+                fresh += L[tr.x] == MESH_NONE ? 1u : 0u;
+                fresh += L[tr.y] == MESH_NONE && tr.y != tr.x ? 1u : 0u;
+                fresh += L[tr.z] == MESH_NONE && tr.z != tr.x && tr.z != tr.y ? 1u : 0u;
+            }
+            if ((t == nt || vn + fresh > MESHLET_VERTICES || tn + 1u > MESHLET_TRIANGLES) && tn > 0u)
+            {
+                // flush the open meshlet: all of its outputs fit, or nothing is written
+                if (!wm.reserve(1u) || !wv.reserve(vn) || !wt.reserve(tn))
+                {
+                    wm.done();
+                    wv.done();
+                    wt.done();
+                    st.t = t;
+                    st.vn = vn;
+                    st.tn = tn;
+                    for (uint i = 0u; i < vn; ++i)
+                        st.verts[i] = verts[i];
+                    for (uint i = 0u; i < tn; ++i)
+                        st.tris[i] = tris[i];
+                    state.set(st);
+                    return KERNEL_MORE;
+                }
+                // bounds, normal cone (average face normal, cutoff from the widest deviation)
+                float3 pts[MESHLET_VERTICES];
+                for (uint i = 0u; i < vn; ++i)
+                    pts[i] = vertices[verts[i]].pos;
+                float4 s = mesh_sphere_of(pts, vn);
+                float3 axis = float3(0.0);
+                for (uint i = 0u; i < tn; ++i)
+                {
+                    float3 a = pts[tris[i].x], b = pts[tris[i].y], c = pts[tris[i].z];
+                    axis += mesh_norm0(mesh_cross(b - a, c - a));
+                }
+                axis = mesh_norm0(axis);
+                float mindp = 1.0;
+                for (uint i = 0u; i < tn; ++i)
+                {
+                    float3 a = pts[tris[i].x], b = pts[tris[i].y], c = pts[tris[i].z];
+                    mindp = min(mindp, mesh_dot(mesh_norm0(mesh_cross(b - a, c - a)), axis));
+                }
+                Meshlet m;
+                m.sphere = s;
+                m.cone = mindp <= 0.0 || all(axis == float3(0.0)) ? float4(0.0, 0.0, 0.0, 1.0) : float4(axis, sqrt(1.0 - mindp * mindp));
+                m.vertex_offset = wv.count();
+                m.triangle_offset = wt.count();
+                m.vertex_count = vn;
+                m.triangle_count = tn;
+                wm.push(m);
+                for (uint i = 0u; i < vn; ++i)
+                {
+                    wv.push(verts[i]);
+                    L[verts[i]] = MESH_NONE;
+                }
+                for (uint i = 0u; i < tn; ++i)
+                    wt.push(tris[i].x | tris[i].y << 8 | tris[i].z << 16);
+                vn = 0u;
+                tn = 0u;
+            }
+            if (t == nt)
+                break;
+            uint3 lt;
+            for (uint k = 0u; k < 3u; ++k)
+            {
+                uint v = tr[k];
+                if (L[v] == MESH_NONE)
+                {
+                    L[v] = vn;
+                    verts[vn] = v;
+                    vn += 1u;
+                }
+                lt[k] = L[v];
+            }
+            tris[tn] = lt;
+            tn += 1u;
         }
-        MeshGroup g;
-        g.sphere = float4(gs.xyz, r);
-        g.first = first;
-        g.count = cnt;
-        groups.push(g);
+        wm.done();
+        wv.done();
+        wt.done();
+        st.t = nt + 1u;
+        st.vn = 0u;
+        st.tn = 0u;
+        st.phase = 2u;
     }
+    if (st.phase == 2u)
+    {
+        // groups of consecutive meshlets (the greedy order keeps them local), bounded by a sphere
+        // around their meshlets' spheres
+        uint nm = meshlets.count();
+        if (!groups.reserve((nm + MESH_GROUP_MESHLETS - 1u) / MESH_GROUP_MESHLETS))
+        {
+            state.set(st);
+            return KERNEL_MORE;
+        }
+        View<Meshlet> M = meshlets.view();
+        for (uint first = 0u; first < nm; first += MESH_GROUP_MESHLETS)
+        {
+            uint cnt = min(MESH_GROUP_MESHLETS, nm - first);
+            float3 c[MESH_GROUP_MESHLETS];
+            for (uint i = 0u; i < cnt; ++i)
+                c[i] = M[first + i].sphere.xyz;
+            float4 gs = mesh_sphere_of(c, cnt);
+            float r = 0.0;
+            for (uint i = 0u; i < cnt; ++i)
+            {
+                float4 s = M[first + i].sphere;
+                r = max(r, sqrt(mesh_dot(s.xyz - gs.xyz, s.xyz - gs.xyz)) + s.w);
+            }
+            MeshGroup g;
+            g.sphere = float4(gs.xyz, r);
+            g.first = first;
+            g.count = cnt;
+            groups.push(g);
+        }
+        st.phase = 3u;
+    }
+    state.set(st);
+    return 0u;
 }

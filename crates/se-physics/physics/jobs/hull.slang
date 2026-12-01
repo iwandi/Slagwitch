@@ -44,7 +44,7 @@ double hull_above(double3 a, double3 b, double3 c, double3 x)
     return l == 0.0 ? 0.0 : hull_dot(n, x - a) / l;
 }
 
-double hull_face_above(In<float3> pts, uint3 f, double3 x) { return hull_above(hull_p(pts, f.x), hull_p(pts, f.y), hull_p(pts, f.z), x); }
+double hull_face_above(Flat<double3> pts, uint3 f, double3 x) { return hull_above(pts[f.x], pts[f.y], pts[f.z], x); }
 
 // Quaternion (x, y, z, w) of a rotation matrix given by rows.
 float4 hull_quat(double3x3 m)
@@ -124,19 +124,34 @@ void hull_jacobi(inout double3x3 a, out double3x3 v)
 }
 
 // The hull of `input`: `points` (body frame, in input order), `triangles` over them (counter-
-// clockwise seen from outside), `info`. Scratch: the faces over input indices, per-face
-// visibility, the horizon edges, the input-to-vertex map.
+// clockwise seen from outside), `info`. Working arrays: the points in double precision, the faces
+// over input indices, per-face visibility, the horizon edges, the input-to-vertex map. All flat
+// (random access at base + i * stride), sized for the worst case up front: a hull of n points has
+// at most 2n - 4 faces.
 [Kernel("hull_build")]
-uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<HullInfo> info, Scratch<uint3> faces, Scratch<uint> visible,
-                Scratch<uint2> edges, Scratch<uint> remap)
+uint hull_build(In<float3> input, Flat<float3> points, Flat<uint3> triangles, Out<HullInfo> info, Flat<double3> points_d, Flat<uint3> faces,
+                Flat<uint> visible, Flat<uint2> edges, Flat<uint> remap)
 {
     uint n = input.count();
     if (n < 4u)
         return HULL_ERR_FEW;
+    // ask for everything before giving up: one restart makes room for all of it
+    uint nf_max = 2u * n;
+    bool room = points_d.resize(n);
+    room = faces.reserve(4u * nf_max) && room;
+    room = visible.reserve(nf_max) && room;
+    room = edges.reserve(3u * nf_max) && room;
+    room = remap.reserve(n) && room;
+    room = points.reserve(n) && room;
+    room = triangles.reserve(nf_max) && room;
+    if (!room)
+        return 0u;
+    Flat<double3> P = points_d;
     double scale = 1e-9;
     for (uint i = 0u; i < n; ++i)
     {
         double3 p = hull_p(input, i);
+        P[i] = p;
         scale = max(scale, max(abs(p.x), max(abs(p.y), abs(p.z))));
     }
     double eps = 1e-7 * scale;
@@ -144,65 +159,74 @@ uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<
     // that plane (last of equals)
     uint i0 = 0u;
     for (uint i = 1u; i < n; ++i)
-        if (hull_p(input, i).x < hull_p(input, i0).x)
+        if (P.get(i).x < P.get(i0).x)
             i0 = i;
-    double3 p0 = hull_p(input, i0);
+    double3 p0 = P.get(i0);
     uint i1 = 0u;
     for (uint i = 1u; i < n; ++i)
-        if (hull_len(hull_p(input, i) - p0) >= hull_len(hull_p(input, i1) - p0))
+        if (hull_len(P.get(i) - p0) >= hull_len(P.get(i1) - p0))
             i1 = i;
-    double3 d1 = hull_p(input, i1) - p0;
+    double3 d1 = P.get(i1) - p0;
     uint i2 = 0u;
     for (uint i = 1u; i < n; ++i)
-        if (hull_len(hull_cross(d1, hull_p(input, i) - p0)) >= hull_len(hull_cross(d1, hull_p(input, i2) - p0)))
+        if (hull_len(hull_cross(d1, P.get(i) - p0)) >= hull_len(hull_cross(d1, P.get(i2) - p0)))
             i2 = i;
-    double3 nrm = hull_cross(d1, hull_p(input, i2) - p0);
+    double3 nrm = hull_cross(d1, P.get(i2) - p0);
     uint i3 = 0u;
     for (uint i = 1u; i < n; ++i)
-        if (abs(hull_dot(nrm, hull_p(input, i) - p0)) >= abs(hull_dot(nrm, hull_p(input, i3) - p0)))
+        if (abs(hull_dot(nrm, P.get(i) - p0)) >= abs(hull_dot(nrm, P.get(i3) - p0)))
             i3 = i;
-    if (hull_len(d1) < eps || hull_len(hull_cross(d1, hull_p(input, i2) - p0)) < eps * scale
-        || abs(hull_dot(nrm, hull_p(input, i3) - p0)) < eps * scale * scale)
+    if (hull_len(d1) < eps || hull_len(hull_cross(d1, P.get(i2) - p0)) < eps * scale
+        || abs(hull_dot(nrm, P.get(i3) - p0)) < eps * scale * scale)
         return HULL_ERR_FLAT;
-    double3 ctr = (p0 + hull_p(input, i1) + hull_p(input, i2) + hull_p(input, i3)) / 4.0;
+    double3 ctr = (p0 + P.get(i1) + P.get(i2) + P.get(i3)) / 4.0;
     faces.clear();
     uint3 start[4] = { uint3(i0, i1, i2), uint3(i0, i3, i1), uint3(i0, i2, i3), uint3(i1, i3, i2) };
     for (uint k = 0u; k < 4u; ++k)
     {
         uint3 f = start[k];
-        faces.push(hull_face_above(input, f, ctr) > 0.0 ? uint3(f.x, f.z, f.y) : f);
+        faces.push(hull_face_above(P, f, ctr) > 0.0 ? uint3(f.x, f.z, f.y) : f);
     }
     for (uint k = 0u; k < n; ++k)
     {
         if (k == i0 || k == i1 || k == i2 || k == i3)
             continue;
-        double3 x = hull_p(input, k);
+        double3 x = P[k];
         uint nf = faces.count();
-        if (!visible.resize(nf))
+        // room for this step: visibility per face, up to 3 horizon edges per visible face, the
+        // kept faces and the new ones; then views (the arrays take no chunks below)
+        // (sized up front; checked anyway, a degenerate input may exceed the bound)
+        bool step = visible.resize(nf);
+        step = edges.reserve(3u * nf) && step;
+        step = faces.reserve(4u * nf) && step;
+        if (!step)
             return 0u;
+        Flat<uint3> F = faces;
+        Flat<uint> V = visible;
+        Flat<uint2> E = edges;
         bool any = false;
         for (uint f = 0u; f < nf; ++f)
         {
-            bool v = hull_face_above(input, faces[f], x) > eps;
-            visible[f] = v ? 1u : 0u;
+            bool v = hull_face_above(P, F[f], x) > eps;
+            V[f] = v ? 1u : 0u;
             any = any || v;
         }
         if (!any)
             continue; // inside
         // the horizon: edges of visible faces not shared with another visible face
-        edges.clear();
+        uint ne = 0u;
         for (uint f = 0u; f < nf; ++f)
         {
-            if (visible[f] == 0u)
+            if (V[f] == 0u)
                 continue;
-            uint3 t = faces[f];
+            uint3 t = F[f];
             uint2 es[3] = { uint2(t.x, t.y), uint2(t.y, t.z), uint2(t.z, t.x) };
             for (uint e = 0u; e < 3u; ++e)
             {
                 uint found = 0xFFFFFFFFu;
-                for (uint j = 0u; j < edges.count(); ++j)
+                for (uint j = 0u; j < ne; ++j)
                 {
-                    uint2 o = edges[j];
+                    uint2 o = E[j];
                     if (o.x == es[e].y && o.y == es[e].x)
                     {
                         found = j;
@@ -211,13 +235,13 @@ uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<
                 }
                 if (found == 0xFFFFFFFFu)
                 {
-                    edges.push(es[e]);
+                    E[ne] = es[e];
+                    ne += 1u;
                 }
                 else
                 {
-                    uint last = edges.count() - 1u;
-                    edges[found] = edges[last];
-                    edges.resize(last);
+                    ne -= 1u;
+                    E[found] = E[ne];
                 }
             }
         }
@@ -225,41 +249,41 @@ uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<
         uint w = 0u;
         for (uint f = 0u; f < nf; ++f)
         {
-            if (visible[f] == 0u)
+            if (V[f] == 0u)
             {
-                faces[w] = faces[f];
+                F[w] = F[f];
                 w += 1u;
             }
         }
-        faces.resize(w);
-        for (uint j = 0u; j < edges.count(); ++j)
-            faces.push(uint3(edges[j].x, edges[j].y, k));
-        if (!faces.ok() || !edges.ok())
-            return 0u;
+        for (uint j = 0u; j < ne; ++j)
+            F[w + j] = uint3(E[j].x, E[j].y, k);
+        faces.resize(w + ne);
     }
 
     // the vertices: input points on a face, in input order
     if (!remap.resize(n))
         return 0u;
+    Flat<uint> R = remap;
+    Flat<uint3> F = faces;
     for (uint i = 0u; i < n; ++i)
-        remap[i] = 0xFFFFFFFFu;
+        R[i] = 0xFFFFFFFFu;
     uint nf = faces.count();
     for (uint f = 0u; f < nf; ++f)
     {
-        uint3 t = faces[f];
-        remap[t.x] = 0u;
-        remap[t.y] = 0u;
-        remap[t.z] = 0u;
+        uint3 t = F[f];
+        R[t.x] = 0u;
+        R[t.y] = 0u;
+        R[t.z] = 0u;
     }
     uint nv = 0u;
     double3 r0 = double3(0.0);
     for (uint i = 0u; i < n; ++i)
     {
-        if (remap[i] == 0xFFFFFFFFu)
+        if (R[i] == 0xFFFFFFFFu)
             continue;
-        remap[i] = nv;
+        R[i] = nv;
         nv += 1u;
-        r0 += hull_p(input, i);
+        r0 += P.get(i);
     }
     if (nv > HULL_MAX_POINTS)
         return HULL_ERR_MANY;
@@ -271,8 +295,8 @@ uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<
     double3x3 cov = double3x3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for (uint f = 0u; f < nf; ++f)
     {
-        uint3 t = faces[f];
-        double3 a = hull_p(input, t.x) - r0, b = hull_p(input, t.y) - r0, c = hull_p(input, t.z) - r0;
+        uint3 t = F[f];
+        double3 a = P.get(t.x) - r0, b = P.get(t.y) - r0, c = P.get(t.z) - r0;
         double v = hull_dot(a, hull_cross(b, c)) / 6.0;
         vol += v;
         double3 s = a + b + c;
@@ -306,28 +330,28 @@ uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<
     double3 center = r0 + com;
 
     // the vertices in the body frame: R^T (x - center)
-    if (!points.resize(nv))
+    if (!points.resize(nv) || !triangles.resize(nf))
         return 0u;
+    Flat<float3> PO = points;
+    Flat<uint3> TO = triangles;
     for (uint i = 0u; i < n; ++i)
     {
-        if (remap[i] == 0xFFFFFFFFu)
+        if (R[i] == 0xFFFFFFFFu)
             continue;
-        double3 d = hull_p(input, i) - center;
+        double3 d = P.get(i) - center;
         double3 b = double3(r[0][0] * d.x + r[1][0] * d.y + r[2][0] * d.z, r[0][1] * d.x + r[1][1] * d.y + r[2][1] * d.z,
                             r[0][2] * d.x + r[1][2] * d.y + r[2][2] * d.z);
-        points[remap[i]] = float3(float(b.x), float(b.y), float(b.z));
+        PO[R[i]] = float3(float(b.x), float(b.y), float(b.z));
     }
-    if (!triangles.resize(nf))
-        return 0u;
     HullInfo h;
     h.inner = 0.0;
     double inner = 1e300;
     for (uint f = 0u; f < nf; ++f)
     {
-        uint3 t = faces[f];
-        uint3 m = uint3(remap[t.x], remap[t.y], remap[t.z]);
-        triangles[f] = m;
-        float3 fa = points[m.x], fb = points[m.y], fc = points[m.z];
+        uint3 t = F[f];
+        uint3 m = uint3(R[t.x], R[t.y], R[t.z]);
+        TO[f] = m;
+        float3 fa = PO[m.x], fb = PO[m.y], fc = PO[m.z];
         double3 qa = double3(double(fa.x), double(fa.y), double(fa.z));
         double3 qb = double3(double(fb.x), double(fb.y), double(fb.z));
         double3 qc = double3(double(fc.x), double(fc.y), double(fc.z));
@@ -343,7 +367,7 @@ uint hull_build(In<float3> input, Out<float3> points, Out<uint3> triangles, Out<
     h.radius = 0.0;
     for (uint i = 0u; i < nv; ++i)
     {
-        float3 p = points[i];
+        float3 p = PO[i];
         h.extent = max(h.extent, abs(p));
         h.radius = max(h.radius, length(p));
     }
