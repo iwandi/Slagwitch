@@ -482,19 +482,23 @@ impl Renderer {
         unsafe { d.destroy_shader_module(module, None) };
         let ui = match ui_spirv {
             Some(code) => {
-                let m = unsafe {
-                    d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("{e:?}"))?
+                let module_of = |code: &[u32]| unsafe {
+                    d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(|e| format!("{e:?}"))
                 };
-                let pass = UiPass {
-                    gather: compute_in(m, c"uiGatherMain")?,
-                    local_sort: compute_in(m, c"uiLocalSortMain")?,
-                    merge: compute_in(m, c"uiMergeMain")?,
-                    scan: compute_in(m, c"uiScanMain")?,
-                    emit: compute_in(m, c"uiEmitMain")?,
-                    draw: create_ui_pipeline(d, m, layout, color_format)?,
-                    comps: ui_comps,
-                };
+                // each compute entry from its own module (only its own groupshared arrays)
+                let mut cs = Vec::new();
+                for (spv, name) in code.compute.iter().zip(shader::UI_COMPUTE) {
+                    let m = module_of(spv)?;
+                    let entry = std::ffi::CString::new(name).unwrap();
+                    let p = compute_in(m, &entry);
+                    unsafe { d.destroy_shader_module(m, None) };
+                    cs.push(p?);
+                }
+                let m = module_of(&code.module)?;
+                let draw = create_ui_pipeline(d, m, layout, color_format);
                 unsafe { d.destroy_shader_module(m, None) };
+                let pass =
+                    UiPass { gather: cs[0], local_sort: cs[1], merge: cs[2], scan: cs[3], emit: cs[4], draw: draw?, comps: ui_comps };
                 Some(pass)
             }
             None => None,
