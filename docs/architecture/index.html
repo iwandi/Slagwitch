@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slagwitch architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: an engineering reference for the person who builds the engine
+   IDEA the engine's own datasheet: one schematic of the data path, then each subsystem drawn from the real build
+   PICTURE the load-time and per-frame data-flow schematic, the hot path in yellow; later the live run graph of three real projects
+   COLOUR white ground, ink #101418, slate rules, one warm yellow #ffd84a for the hot path and the selected job; module dots as quiet hues
+   TYPE Manrope 800 titles + Manrope text, JetBrains Mono for code and names
+   LAYOUT title and figures across the top, schematic full width beneath; sections as full-width bands with text beside drawings; phone stacks and scrolls wide drawings */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#101418);--ink:light-dark(#101418,#e9ecf0);--soft:light-dark(#4a5562,#a9b3bf);--rule:light-dark(#d3d9e0,#2c343e);--panel:light-dark(#f4f6f8,#171d24);--panel2:light-dark(#e9edf1,#1f2630);--hot:#ffd84a;--hotink:#101418;--hotline:light-dark(#d9a800,#ffd84a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Manrope,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-weight:800;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(34px,5vw,52px)}
+h2{font-size:clamp(26px,3.2vw,36px);margin-bottom:10px}
+h3{font-size:19px;margin:22px 0 6px}
+p{margin:0 0 12px;max-width:70ch}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13.5px}
+code{overflow-wrap:anywhere}
+a{color:inherit}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px);border-top:1px solid var(--rule)}
+.wrap{max-width:1240px;margin:0 auto}
+.lead{font-size:18px;color:var(--soft);max-width:66ch;margin-top:12px}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(7.4em,1fr));gap:10px;margin:22px 0 18px}
+.fig1{padding:12px 14px;border:1px solid var(--rule);border-radius:6px}
+.fig1 b{display:block;font-size:clamp(24px,3vw,32px);font-weight:800;line-height:1.1}
+.fig1 span{font-size:13.5px;color:var(--soft)}
+.fig1.hot{background:var(--hot);border-color:var(--hot);color:var(--hotink)}.fig1.hot span{color:#3a3320}
+nav.scroll{display:flex;gap:6px;overflow-x:auto;position:sticky;top:0;z-index:5;background:var(--bg);padding:10px max(5vw,16px);border-bottom:1px solid var(--rule)}
+nav.scroll a{flex:none;text-decoration:none;font-weight:600;font-size:14px;padding:6px 12px;border-radius:99px;border:1px solid var(--rule)}
+nav.scroll a:hover,nav.scroll a:focus-visible{background:var(--panel2);outline:none}
+@media(max-width:899px){nav.scroll{position:static}}
+.dia{overflow-x:auto;margin:10px 0 6px}
+.dia svg{display:block;width:100%;min-width:860px;height:auto}
+.dia.narrow svg{min-width:560px}
+svg text{fill:var(--ink);font:13px Manrope,system-ui,sans-serif}
+svg .t{font-weight:800;font-size:14px}
+svg .s{fill:var(--soft);font-size:12.5px}
+svg .m{font:12.5px "JetBrains Mono",monospace;fill:var(--ink)}
+svg .box{fill:var(--panel);stroke:var(--rule);stroke-width:1.2}
+svg .box2{fill:var(--panel2);stroke:var(--rule)}
+svg .hotbox{fill:var(--hot);stroke:var(--hotline)}
+svg .hotbox+text,svg .onhot{fill:var(--hotink)}
+svg .ln{stroke:var(--soft);stroke-width:1.5;fill:none}
+svg .hl{stroke:var(--hotline);stroke-width:3;fill:none}
+svg .dash{stroke-dasharray:5 4}
+svg .lane{fill:var(--soft);font-weight:700;font-size:12.5px}
+figcaption{font-size:14px;color:var(--soft);max-width:80ch;margin-top:6px}
+.two{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:clamp(18px,3vw,40px);align-items:start}
+@media(max-width:860px){.two{grid-template-columns:minmax(0,1fr)}}
+table{border-collapse:collapse;width:100%;font-size:14.5px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--rule)}
+th{font-size:13.5px;color:var(--soft);font-weight:700}
+.scroll{overflow-x:auto}
+pre{overflow-x:auto;background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:14px 16px;margin:10px 0;line-height:1.6}
+pre code{font-size:13px}
+.k-col{background:light-dark(#dfe9f7,#1d2c40)}.k-uni{background:light-dark(#efe6f7,#2b2238)}.k-rnd{background:light-dark(#dff2e8,#18302a)}.k-cmd{background:var(--hot);color:var(--hotink)}.k-meta{background:light-dark(#eceff2,#252c35)}
+.k{border-radius:3px;padding:0 2px}
+.legend{display:flex;flex-wrap:wrap;gap:8px 14px;font-size:13.5px;margin:8px 0}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:14px;height:14px;border-radius:3px;display:inline-block;border:1px solid var(--rule)}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}
+/* run graph */
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+.tabs button{font:600 15px Manrope,sans-serif;min-height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.tabs button:focus-visible,.chip:focus-visible{outline:3px solid var(--hotline);outline-offset:2px}
+.rg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,380px);gap:22px;align-items:start}
+@media(max-width:900px){.rg{grid-template-columns:minmax(0,1fr)}}
+.phase{border:1px solid var(--rule);border-radius:6px;padding:10px 12px;background:var(--panel)}
+.ph-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 10px;margin-bottom:8px}
+.ph-h b{font-size:16px}
+.tag{font-size:12.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--rule);color:var(--soft);white-space:nowrap}
+.tag.w{border-color:var(--hotline)}
+.levels{display:flex;flex-wrap:wrap;align-items:stretch;gap:6px}
+.lvl{display:flex;flex-direction:column;gap:5px;padding:6px;border:1px dashed var(--rule);border-radius:5px;min-width:0}
+.lvl small{font-size:12px;color:var(--soft)}
+.arrow{align-self:center;color:var(--soft);font-weight:700}
+.chip{display:flex;align-items:center;gap:7px;font:500 13.5px "JetBrains Mono",monospace;min-height:36px;padding:4px 10px;border-radius:5px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer;text-align:left}
+.chip.on{background:var(--hot);color:var(--hotink);border-color:var(--hotline)}
+.chip.pre{box-shadow:inset 3px 0 0 var(--soft)}
+.chip.rel{outline:2px solid var(--hotline);outline-offset:-2px}
+.sync{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:13.5px;color:var(--soft);padding:6px 4px 10px 14px;border-left:2px solid var(--rule);margin-left:18px}
+.sync .cmd{font-family:"JetBrains Mono",monospace;font-size:12.5px;color:var(--ink);background:var(--panel2);border-radius:4px;padding:1px 6px}
+.sync .cmd.rel{background:var(--hot);color:var(--hotink)}
+.detail{position:sticky;top:64px;border:1px solid var(--rule);border-radius:6px;padding:14px 16px}
+@media(max-width:900px){.detail{position:static}}
+.detail h3{margin-top:0;font-family:"JetBrains Mono",monospace;font-size:17px;overflow-wrap:anywhere}
+.detail dl{margin:8px 0 0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 12px;font-size:13.5px}
+.detail dt{color:var(--soft);font-weight:700}
+.detail dd{margin:0;font-family:"JetBrains Mono",monospace;font-size:12.5px;overflow-wrap:anywhere}
+.extra{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:12px;font-size:13.5px;color:var(--soft)}
+.note{font-size:13.5px;color:var(--soft)}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 0}.stack td::before{content:attr(data-l);color:var(--soft);font-weight:700;flex:none}}
+@media(prefers-reduced-motion:no-preference){.flow{stroke-dasharray:6 8;animation:run 1.6s linear infinite}@keyframes run{to{stroke-dashoffset:-28}}}
+</style>
+</head>
+<body>
+<header class="band" style="border-top:0">
+<div class="wrap">
+<h1>Slagwitch architecture</h1>
+<p class="lead">Configuration becomes a schema; the schema shapes one arena of blocks; Slang jobs run over it phase by phase on a worker pool; structural changes wait for the sync point after each phase; the renderer mirrors the arena to the GPU. Rust keeps memory, threads, dispatch, compilation and I/O. Every algorithm is Slang.</p>
+<div class="figs" id="figs"></div>
+<figure class="dia" style="margin:0">
+<svg viewBox="0 0 1200 610" role="img" aria-label="Data flow: at load time project config and modules compile into a schema, the fabric arena, the job library, the plan and the kernel library; every frame, clocks advance and each phase runs its levels of jobs, then a sync point applies structural commands and delivers keyed commands, and the renderer mirrors changed pages to the GPU.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+<g style="color:var(--soft)">
+<text class="lane" x="20" y="22">Load time · App::open</text>
+<rect class="box" x="20" y="36" width="200" height="96" rx="6"/><text class="t" x="34" y="60">Project folder</text><text class="m" x="34" y="82">engine.ron pipeline.ron</text><text class="m" x="34" y="100">schema/ patterns/ jobs/</text><text class="m" x="34" y="118">tuning/ maps/ ui/ meshes/</text>
+<rect class="box" x="262" y="36" width="180" height="96" rx="6"/><text class="t" x="276" y="60">Modules</text><text class="s" x="276" y="82">found by name</text><text class="s" x="276" y="100">requires → merge order</text><text class="s" x="276" y="118">phases placed</text>
+<rect class="box" x="484" y="36" width="196" height="96" rx="6"/><text class="t" x="498" y="60">se-schema</text><text class="s" x="498" y="82">RON → binary Schema</text><text class="s" x="498" y="100">components · commands</text><text class="s" x="498" y="118">assets · patterns · domains</text>
+<rect class="box" x="722" y="36" width="210" height="96" rx="6"/><text class="t" x="736" y="60">Fabric arena</text><text class="s" x="736" y="82">buddy blocks · streams</text><text class="s" x="736" y="100">page tables · id pools</text><text class="s" x="736" y="118">asset blobs</text>
+<rect class="box2" x="974" y="36" width="206" height="96" rx="6"/><text class="t" x="988" y="60">Kernels (Slang)</text><text class="s" x="988" y="82">navmesh · hulls · meshes</text><text class="s" x="988" y="100">meshlets · own DLL</text><text class="s" x="988" y="118">outputs → asset blobs</text>
+<rect class="box2" x="484" y="166" width="196" height="88" rx="6"/><text class="t" x="498" y="190">se-slang</text><text class="s" x="498" y="212">schema.slang · reflect [Job]</text><text class="s" x="498" y="230">codegen → slang-llvm DLL</text>
+<rect class="box" x="722" y="166" width="210" height="88" rx="6"/><text class="t" x="736" y="190">Plan solver</text><text class="s" x="736" y="212">phases → levels of jobs</text><text class="s" x="736" y="230">conflicts need [After]</text>
+<rect class="box" x="974" y="166" width="206" height="88" rx="6"/><text class="t" x="988" y="190">Runtime</text><text class="s" x="988" y="212">worker pool · clocks</text><text class="s" x="988" y="230">command buffers</text>
+<path class="ln" d="M220 84H258" marker-end="url(#ar)"/><path class="ln" d="M442 84H480" marker-end="url(#ar)"/><path class="ln" d="M680 84H718" marker-end="url(#ar)"/>
+<path class="ln" d="M582 132V162" marker-end="url(#ar)"/><text class="s" x="590" y="152">schema</text>
+<path class="ln" d="M352 132V210H480" marker-end="url(#ar)"/><text class="s" x="362" y="202">job files</text>
+<path class="ln" d="M680 210H718" marker-end="url(#ar)"/><path class="ln" d="M932 210H970" marker-end="url(#ar)"/>
+<path class="ln" d="M827 132V162" marker-end="url(#ar)"/>
+<path class="ln dash" d="M1077 132V150H940" /><path class="ln dash" d="M974 84H936" marker-end="url(#ar)"/><text class="s" x="940" y="146">writes blobs</text>
+<text class="lane" x="20" y="300">Every frame · Runtime::run_frame</text>
+<rect class="box" x="20" y="314" width="160" height="96" rx="6"/><text class="t" x="34" y="338">Host I/O</text><text class="s" x="34" y="360">window · devices</text><text class="m" x="34" y="380">InputDevices</text><text class="m" x="34" y="398">Viewport</text>
+<rect class="box" x="214" y="314" width="150" height="96" rx="6"/><text class="t" x="228" y="338">Clocks</text><text class="s" x="228" y="360">game · world · ui</text><text class="s" x="228" y="380">scale · pause</text><text class="s" x="228" y="398">ClockControl</text>
+<rect class="hotbox" x="398" y="314" width="372" height="96" rx="6"/><text class="t onhot" x="412" y="338">Phase k</text><text class="onhot" x="412" y="360">spatial cells → index rebuild</text><text class="onhot" x="412" y="380">level 0 ‖ level 1 ‖ … on the pool</text><text class="onhot" x="412" y="398">batches over blocks · × repeat</text>
+<rect class="hotbox" x="804" y="314" width="186" height="96" rx="6"/><text class="t onhot" x="818" y="338">Sync point</text><text class="onhot" x="818" y="360">despawn · spawn</text><text class="onhot" x="818" y="380">add · remove · lists</text><text class="onhot" x="818" y="398">relations · pools</text>
+<rect class="hotbox" x="1024" y="314" width="156" height="96" rx="6"/><text class="t onhot" x="1038" y="338">Commands</text><text class="onhot" x="1038" y="360">gather</text><text class="onhot" x="1038" y="380">key → deliver</text><text class="onhot" x="1038" y="398">to later phases</text>
+<path class="ln" d="M180 362H210" marker-end="url(#ar)"/><path class="ln" d="M364 362H394" marker-end="url(#ar)"/>
+<path class="hl" d="M770 362H800" marker-end="url(#ar)" style="color:var(--hotline)"/><path class="hl" d="M990 362H1020" marker-end="url(#ar)" style="color:var(--hotline)"/>
+<path class="hl flow" d="M1102 410V448H584V414" marker-end="url(#ar)" style="color:var(--hotline)"/><text class="s" x="600" y="440">next phase (one sync point after each)</text>
+<path class="ln dash" d="M1077 254V310"/><text class="s" x="1084" y="292">plan</text>
+<text class="lane" x="20" y="490">Render · after the last phase</text>
+<rect class="box" x="20" y="504" width="160" height="80" rx="6"/><text class="t" x="34" y="528">EngineStats</text><text class="s" x="34" y="550">fps · phase times</text><text class="s" x="34" y="568">written by the app</text>
+<rect class="box" x="214" y="504" width="180" height="80" rx="6"/><text class="t" x="228" y="528">Mirror</text><text class="s" x="228" y="550">changed pages →</text><text class="s" x="228" y="568">GPU at same offsets</text>
+<rect class="box" x="428" y="504" width="170" height="80" rx="6"/><text class="t" x="442" y="528">Instance cull</text><text class="s" x="442" y="550">frustum · LOD</text><text class="s" x="442" y="568">GPU jobs</text>
+<rect class="box" x="632" y="504" width="170" height="80" rx="6"/><text class="t" x="646" y="528">Meshlet cull</text><text class="s" x="646" y="550">groups of 32</text><text class="s" x="646" y="568">cones · spheres</text>
+<rect class="box" x="836" y="504" width="160" height="80" rx="6"/><text class="t" x="850" y="528">Mesh shader</text><text class="s" x="850" y="550">draw from fabric</text><text class="s" x="850" y="568">Camera singleton</text>
+<rect class="box" x="1030" y="504" width="150" height="80" rx="6"/><text class="t" x="1044" y="528">UI pass</text><text class="s" x="1044" y="550">gather · sort</text><text class="s" x="1044" y="568">SDF quads</text>
+<path class="ln" d="M180 544H210" marker-end="url(#ar)"/><path class="ln" d="M394 544H424" marker-end="url(#ar)"/><path class="ln" d="M598 544H628" marker-end="url(#ar)"/><path class="ln" d="M802 544H832" marker-end="url(#ar)"/><path class="ln" d="M996 544H1026" marker-end="url(#ar)"/>
+<path class="ln dash" d="M897 410V470H304V500" marker-end="url(#ar)"/>
+</g>
+</svg>
+<figcaption>The whole engine on one sheet. Top: what <code>App::open</code> builds once. Middle, in yellow: the per-frame hot path, one sync point after every phase. Bottom: the GPU side, which reads the same arena through a mirror at identical offsets.</figcaption>
+</figure>
+</div>
+</header>
+
+<nav class="scroll" aria-label="Sections">
+<a href="#fabric">Fabric</a><a href="#modules">Modules</a><a href="#queries">Queries</a><a href="#deps">Dependencies</a><a href="#rungraph">Run graph</a><a href="#kernels">Kernels</a><a href="#options">Options</a><a href="#crates">Crates</a>
+</nav>
+
+<section class="band" id="fabric"><div class="wrap">
+<h2>The fabric: one arena, blocks by format</h2>
+<div class="two">
+<div>
+<p>All state lives in one reserved arena split by a buddy allocator into power-of-two blocks. Every block starts with a 64-byte header (kind, order, owning stream, <code>next</code>/<code>prev</code> chain links, instance range). A <b>stream</b> is one component's data; its page table maps id pages to the blocks that hold them.</p>
+<p>A <b>pattern</b> is a set of components with a storage format each. Entities are ids from a pattern's id pool; a handle is generation and id, so stale handles read nothing. Jobs never see patterns directly: they see columns, and the glue finds every pattern that has what a job asks for.</p>
+<h3>Storage formats</h3>
+<table class="stack"><thead><tr><th>Format</th><th>Shape</th><th>Used for</th></tr></thead><tbody>
+<tr><td data-l="Format"><code>Linear1</code></td><td data-l="Shape">dense columns per id page</td><td data-l="Used for">most components</td></tr>
+<tr><td data-l="Format"><code>LinearN</code></td><td data-l="Shape">N elements per instance, optional count</td><td data-l="Used for">wheels, inventories</td></tr>
+<tr><td data-l="Format"><code>Lookup1</code></td><td data-l="Shape">sparse, sorted keys</td><td data-l="Used for">optional and rare components</td></tr>
+<tr><td data-l="Format"><code>LookupN</code></td><td data-l="Shape">lists in a compacting pool</td><td data-l="Used for">children, joint edges, buffs</td></tr>
+<tr><td data-l="Format"><code>Spatial</code></td><td data-l="Shape">pattern in a domain; cell column</td><td data-l="Used for">neighbour and box queries</td></tr>
+</tbody></table>
+</div>
+<figure style="margin:0">
+<div class="dia narrow"><svg viewBox="0 0 600 430" role="img" aria-label="The arena holds blocks of different kinds; a component stream's page table maps id pages to data blocks; a pattern lists components with formats.">
+<defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+<g style="color:var(--soft)">
+<text class="lane" x="10" y="18">Arena (reserved, committed on demand)</text>
+<rect class="box2" x="10" y="28" width="56" height="44"/><text class="m" x="16" y="55">Root</text>
+<rect class="box" x="66" y="28" width="56" height="44"/><text class="m" x="72" y="48">Def</text><text class="s" x="72" y="64">schema</text>
+<rect class="box" x="122" y="28" width="56" height="44"/><text class="m" x="128" y="48">Dir</text><text class="s" x="128" y="64">streams</text>
+<rect class="hotbox" x="178" y="28" width="112" height="44"/><text class="m onhot" x="186" y="48">Data LF1</text><text class="onhot" x="186" y="64" style="font-size:12px">Transform</text>
+<rect class="box" x="290" y="28" width="66" height="44"/><text class="m" x="296" y="48">LK1</text><text class="s" x="296" y="64">sparse</text>
+<rect class="box" x="356" y="28" width="66" height="44"/><text class="m" x="362" y="48">LKN</text><text class="s" x="362" y="64">lists</text>
+<rect class="box" x="422" y="28" width="70" height="44"/><text class="m" x="428" y="48">Asset</text><text class="s" x="428" y="64">blobs</text>
+<rect class="box" x="492" y="28" width="56" height="44"/><text class="m" x="498" y="48">Pool</text><text class="s" x="498" y="64">ids</text>
+<rect x="548" y="28" width="42" height="44" fill="none" stroke="var(--rule)" stroke-dasharray="4 3"/><text class="s" x="553" y="55">free</text>
+<text class="lane" x="10" y="112">Stream of Transform</text>
+<rect class="box" x="10" y="122" width="170" height="104" rx="6"/><text class="t" x="22" y="146">page table</text><text class="m" x="22" y="170">page 0 → block A</text><text class="m" x="22" y="190">page 1 → block A</text><text class="m" x="22" y="210">page 2 → block B</text>
+<path class="ln" d="M180 168C230 168 230 72 234 76" marker-end="url(#ar2)"/>
+<rect class="hotbox" x="230" y="122" width="360" height="104" rx="6"/><text class="t onhot" x="244" y="146">Data block (Linear1)</text><text class="onhot" x="244" y="168">64 B header · inst range · next/prev</text>
+<rect x="244" y="180" width="104" height="34" fill="var(--bg)" stroke="var(--hotline)"/><text class="m" x="252" y="202">pos[...]</text>
+<rect x="352" y="180" width="104" height="34" fill="var(--bg)" stroke="var(--hotline)"/><text class="m" x="360" y="202">rot[...]</text>
+<rect x="460" y="180" width="118" height="34" fill="var(--bg)" stroke="var(--hotline)"/><text class="m" x="468" y="202">scale[...]</text>
+<text class="lane" x="10" y="266">Pattern "enemy" (geowars)</text>
+<g id="patdraw"></g>
+</g></svg></div>
+<figcaption>Columns of one component sit together in a block, one block per page range; a job batch walks a block's columns directly. The pattern row comes from the real geowars schema.</figcaption>
+</figure>
+</div>
+</div></section>
+
+<section class="band" id="modules"><div class="wrap">
+<h2>Modules: directories that plug in one way</h2>
+<div class="two">
+<figure style="margin:0">
+<div class="dia narrow"><svg viewBox="0 0 600 390" role="img" aria-label="Module requires graph: core at the base; render, input, nav and physics require core; gameplay requires core and input; ui requires render and gameplay; projects sit on top.">
+<defs><marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+<g style="color:var(--soft)" id="modgraph"></g></svg></div>
+<figcaption>Arrows read "requires". A project names its modules in <code>engine.ron</code>; requirements are pulled in and merged first, so a module's schema exists before the modules that build on it.</figcaption>
+</figure>
+<div>
+<p>A module is a folder with a <code>module.ron</code>. It brings schema, patterns, jobs, kernels, prelude libraries and phases, and says where its phases go. The engine's own modules live beside the crate that serves them; a project's live in its <code>modules/</code>. Names resolve on a search path: project, then <code>module_paths</code>, then the engine.</p>
+<pre><code>nav/
+  module.ron        name, requires, jobs, kernels, prelude,
+                    options, phases + placement
+  schema/nav.ron    components · commands · assets
+  patterns/nav.ron  nav_crowd
+  jobs/nav.slang          [Job] nav_plan nav_steer nav_crowd
+  jobs/nav_lib.slang      shared A*, funnel (module)
+  jobs/nav_kernels.slang  [Kernel] nav_build nav_find_path</code></pre>
+</div>
+</div>
+<div class="scroll"><table class="stack" id="modtable"><thead><tr><th>Module</th><th>Requires</th><th>Phases it places</th><th>Jobs</th><th>Kernels</th><th>Options</th></tr></thead><tbody></tbody></table></div>
+</div></section>
+
+<section class="band" id="queries"><div class="wrap">
+<h2>Queries: the signature is the query</h2>
+<p>A job is a Slang function marked <code>[Job]</code>. Nothing registers it: the build reflects every parameter, and the parameter's form decides what it binds, what the job requires and how the solver orders it. Direction is access: <code>in</code> reads, <code>inout</code> and <code>out</code> write.</p>
+<pre><code><span class="k k-meta">[Job("enemy_steer")] [Phase("think")] [With("Enemy")] [After("ship_control")]</span>
+void enemy_steer(<span class="k k-col">[Field("Transform.pos")] float3 pos</span>, <span class="k k-col">[Field("Velocity.linear")] inout float3 vel</span>,
+                 <span class="k k-col">[Field("Enemy.kind")] uint kind</span>, <span class="k k-col">[Field("Enemy.speed")] float speed</span>,
+                 <span class="k k-col">[Field("Enemy.phase")] inout float phase</span>, <span class="k k-meta">[InstanceId] uint id</span>, <span class="k k-meta">[Handle] uint64_t me</span>,
+                 <span class="k k-rnd">Region_arena near</span>, <span class="k k-rnd">Pawns pawns</span>, <span class="k k-rnd">Lookup&lt;Transform&gt; xf</span>, <span class="k k-rnd">Teams&lt;TeamState&gt; teams</span>,
+                 <span class="k k-rnd">Asset&lt;Tuning_enemy&gt; enemies</span>, <span class="k k-cmd">CommandBuffer&lt;Hit&gt; hits</span>, <span class="k k-uni">Frame frame</span>)</code></pre>
+<div class="legend"><span><i class="sw k-col"></i>columns of the slot's own instance</span><span><i class="sw k-rnd"></i>random access to others</span><span><i class="sw k-cmd"></i>commands out</span><span><i class="sw k-uni"></i>uniform</span><span><i class="sw k-meta"></i>attributes and identity</span></div>
+<p class="note">Real job from <code>crates/se-app/examples/geowars/jobs/game.slang</code>. It runs over every instance that has Transform, Velocity and Enemy, writes two columns, reads the arena's spatial index, and buffers <code>Hit</code> commands that <code>enemy_die</code> receives two phases later.</p>
+<div class="scroll"><table class="stack"><thead><tr><th>Parameter form</th><th>Binds</th><th>The solver sees</th></tr></thead><tbody id="qtable"></tbody></table></div>
+<h3>How a query turns into work</h3>
+<p>Required components are the column components plus <code>[With]</code>; <code>[Without]</code> excludes. Every pattern that matches contributes segments of id pages; each segment is dispatched with one of three generated entries: <b>Direct</b> (all columns dense), <b>Masked</b> (a live mask, e.g. an optional component), <b>Indexed</b> (mixed or sparse formats). <code>[Changed("C.f")]</code> skips pages whose columns were not written since the job last ran. Batches split blocks across the worker pool.</p>
+</div></section>
+
+<section class="band" id="deps"><div class="wrap">
+<h2>Dependencies: four kinds, all checked before the first frame</h2>
+<div class="two">
+<div>
+<h3>1 · Modules require modules</h3>
+<p>Load and merge order (graph above). A cycle or an unknown name stops the load.</p>
+<h3>2 · Phases are ordered</h3>
+<p>The project's <code>pipeline.ron</code> lists phases; a module phase it does not list is inserted by its placement (<code>First</code>, <code>Last</code>, <code>After("x")</code>, <code>Before("x")</code>) with its clock and repeat. Physics places eight phases on the <code>world</code> clock, two of them repeated.</p>
+<h3>3 · Inside a phase: shared columns need an order</h3>
+<p>Two jobs conflict when they touch the same column (or, through <code>Lookup</code>, any field of a component) and one writes. A conflict with no <code>[After]</code> path between them is an error, not a guess. The solver turns the edges into levels: jobs in one level run together.</p>
+<h3>4 · Across phases: commands wait for a sync point</h3>
+<p>A <code>CommandBuffer&lt;E&gt;</code> producer must run in an earlier phase than any <code>Commands&lt;E&gt;</code> consumer. Structural changes from <code>WorldCommands</code> (spawn, despawn, add, remove, lists, relations) apply at the sync point, in a fixed order.</p>
+</div>
+<figure style="margin:0">
+<div class="dia narrow"><svg viewBox="0 0 600 590" role="img" aria-label="Two worked examples from geowars: in phase think, ship_control and director share level 0 and enemy_steer waits in level 1 because it writes Velocity.linear too; across phases, Hit commands from think and collide reach enemy_die in resolve through the sync points, and AddScore reaches player_score in fx.">
+<defs><marker id="ar4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+<g style="color:var(--soft)">
+<text class="lane" x="10" y="18">In phase "think" (geowars)</text>
+<rect class="box" x="10" y="30" width="580" height="150" rx="6"/>
+<text class="s" x="24" y="52">level 0</text><text class="s" x="350" y="52">level 1</text>
+<rect class="box2" x="24" y="62" width="190" height="40" rx="5"/><text class="m" x="36" y="87">ship_control</text>
+<rect class="box2" x="24" y="116" width="190" height="40" rx="5"/><text class="m" x="36" y="141">director</text>
+<rect class="hotbox" x="350" y="62" width="200" height="40" rx="5"/><text class="m onhot" x="362" y="87">enemy_steer</text>
+<path class="hl" d="M214 82H346" marker-end="url(#ar4)" style="color:var(--hotline)"/>
+<text class="s" x="224" y="72">[After]</text><text class="m" x="224" y="122" style="font-size:12px">both write</text><text class="m" x="224" y="140" style="font-size:12px">Velocity.linear</text>
+<text class="lane" x="10" y="216">Across phases: commands (geowars)</text>
+<g id="cmdflow"></g>
+</g></svg></div>
+<figcaption>Both examples are the solver's real output for geowars. The run graph below shows every phase, level, edge and command flow of three projects.</figcaption>
+</figure>
+</div>
+<div class="scroll"><table class="stack"><thead><tr><th>Sync point step</th><th>What happens</th></tr></thead><tbody>
+<tr><td data-l="Step">1 · Despawns</td><td data-l="What">unlink relations; pooled instances are released (the <code>pool_release</code> job writes their inactive values); orphans go to the <code>relation_policy</code> job, round after round until nothing cascades</td></tr>
+<tr><td data-l="Step">2 · Job spawns</td><td data-l="What">templates applied; provisional handles in the same frame resolved, also inside values (prefab parts naming each other)</td></tr>
+<tr><td data-l="Step">3 · Components</td><td data-l="What">add, add with value, remove; then field sets in record order</td></tr>
+<tr><td data-l="Step">4 · Relations and lists</td><td data-l="What">attach and detach, then LookupN push, remove and clear</td></tr>
+<tr><td data-l="Step">5 · Host spawns, pool spares</td><td data-l="What">host commands; released pool slots become free from the next sync point</td></tr>
+<tr><td data-l="Step">6 · Keyed commands</td><td data-l="What">gathered from the phase's buffers, sorted by key, delivered to <code>Commands&lt;E&gt;</code> jobs of later phases</td></tr>
+</tbody></table></div>
+</div></section>
+
+<section class="band" id="rungraph"><div class="wrap">
+<h2>Run graph of three real projects</h2>
+<p>Dumped from the solver of each project as it builds today. Phases run top to bottom, levels left to right; a sync point follows every phase. Select a job to see its query, the jobs it waits for and the commands it sends; related jobs are outlined.</p>
+<div class="tabs" role="group" aria-label="Project" id="tabs"></div>
+<div class="legend" id="modlegend"></div>
+<div class="rg">
+<div id="graph"></div>
+<aside class="detail" id="detail" aria-live="polite"></aside>
+</div>
+</div></section>
+
+<section class="band" id="kernels"><div class="wrap">
+<h2>Kernels: whole-dataset algorithms, block by block</h2>
+<div class="two">
+<div>
+<p>A <code>[Kernel]</code> runs once per call over whole inputs: the navmesh build, convex hulls, every generated mesh, meshlets. Kernels compile into their own library right after the fabric exists, so a game can call them again at run time.</p>
+<p>Their memory is a second arena cut into 64 KiB chunks. <code>Out&lt;T&gt;</code> grows as a chain of chunks taken from the call's magazine and never moves. <code>Flat&lt;T&gt;</code> is one contiguous run bound as a typed buffer, for random access at Vec speed; it grows between runs. When a resumable kernel's magazine runs dry it saves its <code>State</code>, returns <code>KERNEL_MORE</code> and continues after the refill; others start over once with room for everything.</p>
+<div class="scroll"><table class="stack"><thead><tr><th>Parameter</th><th>Kernel memory</th></tr></thead><tbody>
+<tr><td data-l="Parameter"><code>In&lt;T&gt;</code></td><td data-l="Memory">host slice, read-only</td></tr>
+<tr><td data-l="Parameter"><code>Out&lt;T&gt;</code> · <code>Scratch&lt;T&gt;</code></td><td data-l="Memory">chunk chain; <code>view()</code>, <code>writer()</code></td></tr>
+<tr><td data-l="Parameter"><code>Flat&lt;T&gt;</code></td><td data-l="Memory">one run; <code>b[i]</code>, <code>remove(i)</code></td></tr>
+<tr><td data-l="Parameter"><code>State&lt;S&gt;</code></td><td data-l="Memory">resume point across <code>KERNEL_MORE</code></td></tr>
+</tbody></table></div>
+<p class="note" id="kernlist"></p>
+</div>
+<figure style="margin:0">
+<div class="dia narrow"><svg viewBox="0 0 600 360" role="img" aria-label="A kernel call: the host fills a magazine of free chunks; Out arrays link chunks from it; Flat arrays are single runs; when the magazine runs dry a resumable kernel returns KERNEL_MORE and the host refills and calls it again.">
+<defs><marker id="ar5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+<g style="color:var(--soft)">
+<rect class="box" x="10" y="20" width="170" height="130" rx="6"/><text class="t" x="24" y="44">Magazine</text>
+<g id="mag"></g>
+<rect class="box" x="230" y="20" width="360" height="62" rx="6"/><text class="t" x="244" y="42">Out&lt;Meshlet&gt;</text><text class="s" x="244" y="64">chunk table →</text>
+<g id="chain"></g>
+<rect class="box" x="230" y="96" width="360" height="54" rx="6"/><text class="t" x="244" y="118">Flat&lt;uint&gt; local</text>
+<rect class="hotbox" x="370" y="106" width="200" height="32" rx="3"/><text class="m onhot" x="380" y="127">one run: base + i</text>
+<path class="ln" d="M180 70H226" marker-end="url(#ar5)"/><text class="s" x="186" y="62">take</text>
+<rect class="box2" x="10" y="200" width="170" height="70" rx="6"/><text class="t" x="24" y="224">Kernel runs</text><text class="s" x="24" y="246">push · view · set</text>
+<rect class="hotbox" x="230" y="200" width="170" height="70" rx="6"/><text class="t onhot" x="244" y="224">KERNEL_MORE</text><text class="onhot" x="244" y="246">State saved</text>
+<rect class="box" x="450" y="200" width="140" height="70" rx="6"/><text class="t" x="464" y="224">Host</text><text class="s" x="464" y="246">refill · grow Flat</text>
+<path class="ln" d="M180 235H226" marker-end="url(#ar5)"/><path class="ln" d="M400 235H446" marker-end="url(#ar5)"/>
+<path class="hl" d="M520 270V320H95V274" marker-end="url(#ar5)" style="color:var(--hotline)"/><text class="s" x="210" y="312">call again: continue from State</text>
+</g></svg></div>
+<figcaption>Load-time builds are first calls, so they avoid the old rerun-on-growth cost; warm calls keep their chunks and take nothing new.</figcaption>
+</figure>
+</div>
+</div></section>
+
+<section class="band" id="options"><div class="wrap">
+<h2>Options: every knob and where it lives</h2>
+<div class="two">
+<div>
+<h3>engine.ron</h3>
+<div class="scroll"><table class="stack"><thead><tr><th>Key</th><th>Sets</th></tr></thead><tbody>
+<tr><td data-l="Key"><code>modules</code>, <code>module_paths</code></td><td data-l="Sets">which modules, where to look</td></tr>
+<tr><td data-l="Key"><code>options</code></td><td data-l="Sets">module variants, e.g. <code>"ui.cpu_layout"</code></td></tr>
+<tr><td data-l="Key"><code>app</code></td><td data-l="Sets">title, size, fixed_hz, max_steps, screens, offscreen_frames, lod_px, vars</td></tr>
+<tr><td data-l="Key"><code>fabric</code></td><td data-l="Sets">arena reserve, min and max block order</td></tr>
+<tr><td data-l="Key"><code>threads</code>, <code>slang</code>, <code>debug</code></td><td data-l="Sets">worker reserve, compiler, checks</td></tr>
+</tbody></table></div>
+<h3>Module options</h3>
+<div class="scroll"><table class="stack"><thead><tr><th>Option</th><th>Effect</th></tr></thead><tbody>
+<tr><td data-l="Option"><code>gameplay.input</code></td><td data-l="Effect">player slots and input mapping jobs; on when the project has input actions</td></tr>
+<tr><td data-l="Option"><code>gameplay.pools</code></td><td data-l="Effect">the pool release job; on when a pattern is pooled</td></tr>
+<tr><td data-l="Option"><code>ui.cpu_layout</code></td><td data-l="Effect">UI layout as a CPU job instead of the GPU job</td></tr>
+</tbody></table></div>
+<h3>Command line (every project)</h3>
+<pre><code>--frames N  --offscreen  --capture out.png  --validation  --novsync
+--threads N  --opt module.option  --set group.field=value
+--var name=value  --report  --noscreens  --out DIR</code></pre>
+</div>
+<div>
+<h3>Patterns</h3>
+<div class="scroll"><table class="stack"><thead><tr><th>Key</th><th>Sets</th></tr></thead><tbody>
+<tr><td data-l="Key"><code>components</code>, <code>optional</code></td><td data-l="Sets">what instances have; optional ones are added and removed</td></tr>
+<tr><td data-l="Key"><code>default</code>, <code>storage</code></td><td data-l="Sets">format per pattern or per component: Linear1 (block_order, layout), LinearN (repeat, counted), Lookup1, LookupN</td></tr>
+<tr><td data-l="Key"><code>id_pool</code></td><td data-l="Sets">extent pages, reuse</td></tr>
+<tr><td data-l="Key"><code>scope</code>, <code>template</code>, <code>pool</code></td><td data-l="Sets">singletons (Global, Teams, Players), spawn template, pooled reuse</td></tr>
+<tr><td data-l="Key"><code>Spatial(domain, …)</code></td><td data-l="Sets">membership in a spatial domain (cell size, bounds)</td></tr>
+</tbody></table></div>
+<h3>Pipeline and solver</h3>
+<div class="scroll"><table class="stack"><thead><tr><th>Key</th><th>Sets</th></tr></thead><tbody>
+<tr><td data-l="Key"><code>phases</code></td><td data-l="Sets">phase order; module phases fill in by placement</td></tr>
+<tr><td data-l="Key"><code>repeat</code>, <code>clocks</code></td><td data-l="Sets">iterations per frame; phase clocks and clock parents</td></tr>
+<tr><td data-l="Key"><code>ambiguity</code></td><td data-l="Sets">Error (default), Warn, DeclarationOrder</td></tr>
+<tr><td data-l="Key"><code>write_granularity</code></td><td data-l="Sets">Field (default) or Component</td></tr>
+</tbody></table></div>
+<h3>Other config roles</h3>
+<p class="note">tuning/ (groups and per-kind tables as asset blobs) · templates/ and prefabs with parts · startup/ spawns · input/ actions and bindings · maps/ grids for navmeshes · meshes/ generators · fonts/ icons/ ui/ screens · relations.</p>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="crates"><div class="wrap">
+<h2>Crates: Rust hosts, Slang computes</h2>
+<div class="scroll"><table class="stack" id="cratetable"><thead><tr><th>Crate</th><th>Rust (host)</th><th>Slang it carries</th></tr></thead><tbody></tbody></table></div>
+<p class="note">Built from the code on 2026-12-03 (commit e6c5a66): the run graph and module data come from a dump of each project's solved plan; nothing on this page is sample data.</p>
+</div></section>
+
+<script>
+{
+const DATA=[{"p":"geowars","mods":[{"n":"core","r":[],"ph":[],"k":[],"o":[]},{"n":"render","r":["core"],"ph":[],"k":["kernels/mesh.slang"],"o":[]},{"n":"input","r":["core"],"ph":[],"k":[],"o":[]},{"n":"gameplay","r":["core","input"],"ph":["player_scan:First","players:After(\"player_scan\")","lifetime:Last"],"k":[],"o":["input","pools"]},{"n":"ui","r":["render","gameplay"],"ph":["ui:Before(\"lifetime\")"],"k":[],"o":["cpu_layout"]}],"phases":[{"name":"player_scan","repeat":1,"clock":"game","levels":[["player_scan"]]},{"name":"players","repeat":1,"clock":"game","levels":[["player_table"],["player_slots"],["input_map"]]},{"name":"input","repeat":1,"clock":"game","levels":[["spawn_ships","autopilot"]]},{"name":"think","repeat":1,"clock":"game","levels":[["ship_control","director"],["enemy_steer"]]},{"name":"move","repeat":1,"clock":"game","levels":[["integrate"],["ship_move"],["enemy_spin"]]},{"name":"collide","repeat":1,"clock":"game","levels":[["bullet_step","ship_hit"]]},{"name":"resolve","repeat":1,"clock":"game","levels":[["enemy_die","team_lives"]]},{"name":"fx","repeat":1,"clock":"game","levels":[["player_score","particle_step"],["grid_step"]]},{"name":"hud","repeat":1,"clock":"game","levels":[["attach_bars","bar_fill","bar_text","track_score","camera_follow"],["hud_text","hud_show"]]},{"name":"ui","repeat":1,"clock":"game","levels":[]},{"name":"lifetime","repeat":1,"clock":"game","levels":[["lifetime_tick","player_reset","team_reset"]]}],"sync":["relation_policy","pool_release"],"spatial":["spatial.arena.cells"],"gpu":["ui_layout@ui","shock_ring@fx"],"jobs":[{"name":"lifetime_tick","phase":"lifetime","module":"gameplay","writes":["Lifetime.t"],"required":["Lifetime"],"without":["Inactive"],"world":true},{"name":"player_scan","phase":"player_scan","module":"gameplay","reads":["Player.slot"],"required":["Player"],"lookups":["PlayerSlots"],"buffers":["SlotOf"]},{"name":"player_table","phase":"players","module":"gameplay","writes":["PlayerSlots.p0","PlayerSlots.p1","PlayerSlots.p2","PlayerSlots.p3","PlayerSlots.p4","PlayerSlots.p5","PlayerSlots.p6","PlayerSlots.p7","PlayerSlots.mask"],"required":["PlayerSlots"],"queue":"SlotOf"},{"name":"relation_policy","phase":"sync","module":"gameplay","without":["Inactive"],"queue":"Orphaned","world":true,"assets":["RelationPolicy"]},{"name":"player_slots","phase":"players","module":"gameplay","writes":["SlotPolicy.idle"],"required":["SlotPolicy"],"after":["player_table"],"lookups":["PlayerSlots","Player","InputDevices"],"world":true,"assets":["InputRules"]},{"name":"input_map","phase":"players","module":"gameplay","reads":["Player.source","Player.device","Player.pawn"],"writes":["PlayerInput.aim","PlayerInput.fire","PlayerInput.move","PlayerInput.frame","PlayerInput.held"],"required":["Player","PlayerInput"],"after":["player_slots"],"lookups":["InputDevices","Viewport","Transform"],"assets":["InputBinding","InputRules"]},{"name":"pool_release","phase":"sync","module":"gameplay","without":["Inactive"],"queue":"Released","world":true,"assets":["PoolValue"]},{"name":"spawn_ships","phase":"input","module":"project","reads":["Player.pawn"],"required":["Player"],"lookups":["Transform"],"world":true},{"name":"autopilot","phase":"input","module":"project","reads":["Player.source","Player.pawn"],"writes":["PlayerInput.move","PlayerInput.aim","PlayerInput.fire"],"required":["Player","PlayerInput"],"lookups":["Transform"],"assets":["Tuning_ai","Tuning_arena"],"regions":["arena"]},{"name":"ship_control","phase":"think","module":"project","reads":["Controlled.player","Transform.pos"],"writes":["Velocity.linear","Ship.aim","Ship.cooldown","Ship.dead"],"required":["Controlled","Transform","Velocity","Ship"],"lookups":["PlayerInput"],"world":true,"assets":["Tuning_ship"]},{"name":"enemy_steer","phase":"think","module":"project","reads":["Transform.pos","Enemy.kind","Enemy.speed"],"writes":["Velocity.linear","Enemy.phase"],"required":["Transform","Velocity","Enemy"],"after":["ship_control"],"lookups":["Player","PlayerSlots","Transform","TeamState","TeamSlots"],"buffers":["Hit"],"assets":["Tuning_enemy"],"regions":["arena"]},{"name":"director","phase":"think","module":"project","writes":["GameState.time","GameState.acc","GameState.seq","GameState.restart"],"required":["GameState"],"lookups":["Player","PlayerSlots","Transform","TeamState","TeamSlots"],"world":true,"assets":["Tuning_waves","Tuning_enemy","Tuning_arena"]},{"name":"integrate","phase":"move","module":"project","writes":["Transform.pos","Velocity.linear"],"required":["Transform","Velocity"],"without":["Inactive"],"assets":["Tuning_arena"]},{"name":"ship_move","phase":"move","module":"project","reads":["Velocity.linear","Ship.dead"],"writes":["Transform.pos","Transform.rot","Transform.scale"],"required":["Transform","Velocity","Ship"],"after":["integrate"]},{"name":"enemy_spin","phase":"move","module":"project","reads":["Velocity.linear","Enemy.kind","Enemy.phase"],"writes":["Transform.rot"],"required":["Transform","Velocity","Enemy"],"after":["ship_move"]},{"name":"bullet_step","phase":"collide","module":"project","reads":["Transform.pos","Velocity.linear","Owner.player"],"required":["Transform","Velocity","Owner"],"without":["Inactive"],"lookups":["Body"],"buffers":["Hit"],"world":true,"assets":["Tuning_arena"],"regions":["arena"]},{"name":"ship_hit","phase":"collide","module":"project","reads":["Transform.pos","Transform.scale","Controlled.player"],"writes":["Ship.dead"],"required":["Transform","Ship","Controlled"],"lookups":["TeamState","TeamSlots"],"buffers":["LoseLife","AddScore"],"world":true,"assets":["Tuning_ship","Tuning_fx"],"regions":["arena"]},{"name":"enemy_die","phase":"resolve","module":"project","reads":["Transform.pos","Renderable.color","Enemy.kind"],"writes":["Health.hp"],"required":["Transform","Renderable","Enemy","Health"],"buffers":["AddScore"],"queue":"Hit","world":true,"assets":["Tuning_enemy","Tuning_fx"]},{"name":"team_lives","phase":"resolve","module":"project","writes":["TeamState.lives","TeamState.last_death"],"required":["TeamState"],"queue":"LoseLife"},{"name":"player_score","phase":"fx","module":"project","writes":["PlayerState.score","PlayerState.kills","PlayerState.mult"],"required":["PlayerState"],"queue":"AddScore"},{"name":"particle_step","phase":"fx","module":"project","reads":["Lifetime.t","Fade.max","Fade.color"],"writes":["Velocity.linear","Transform.rot","Transform.scale","Renderable.color"],"required":["Velocity","Lifetime","Fade","Transform","Renderable"],"without":["Inactive"]},{"name":"grid_step","phase":"fx","module":"project","reads":["GridPoint.rest"],"writes":["Transform.pos","GridPoint.vel","Renderable.color"],"required":["Transform","GridPoint","Renderable"],"after":["particle_step"],"assets":["Tuning_fx"],"regions":["arena"]},{"name":"attach_bars","phase":"hud","module":"project","reads":["Health.bar"],"required":["Health","Enemy"],"world":true,"assets":["Tuning_hud"]},{"name":"bar_fill","phase":"hud","module":"project","reads":["BarOf.enemy","UiRect.offset_max","UiStyle.color"],"required":["BarOf","UiRect","UiStyle"],"lookups":["Health"],"world":true},{"name":"bar_text","phase":"hud","module":"project","reads":["BarOf.enemy","UiText.font","UiText.size","UiText.color","UiText.align","UiText.wrap","UiText.outline","UiText.outline_color","UiText.glow","UiText.glow_color","UiText.len","UiText.c0","UiText.c1","UiText.c2","UiText.c3"],"required":["BarOf","UiText"],"lookups":["Health"],"world":true},{"name":"track_score","phase":"hud","module":"project","reads":["GameState.restart"],"writes":["GameState.best","GameState.last_total","GameState.banner"],"required":["GameState"],"lookups":["PlayerState","PlayerSlots"],"assets":["Tuning_hud"]},{"name":"hud_text","phase":"hud","module":"project","reads":["Hud.kind","Hud.slot","UiText.font","UiText.size","UiText.color","UiText.align","UiText.wrap","UiText.outline","UiText.outline_color","UiText.glow","UiText.glow_color","UiText.len","UiText.c0","UiText.c1","UiText.c2","UiText.c3"],"required":["Hud","UiText"],"after":["track_score"],"lookups":["PlayerState","PlayerSlots","Player","GameState","EngineStats"],"world":true},{"name":"hud_show","phase":"hud","module":"project","reads":["Hud.kind","Hud.slot","UiNode.visible","UiNode.alpha"],"required":["Hud","UiNode"],"after":["track_score"],"lookups":["Player","PlayerSlots","TeamState","TeamSlots","GameState"],"world":true,"assets":["Tuning_hud"]},{"name":"camera_follow","phase":"hud","module":"project","writes":["Camera.eye","Camera.target"],"required":["Camera"],"lookups":["Player","PlayerSlots","Transform"]},{"name":"player_reset","phase":"lifetime","module":"project","writes":["PlayerState.score","PlayerState.kills","PlayerState.mult"],"required":["PlayerState"],"lookups":["GameState"]},{"name":"team_reset","phase":"lifetime","module":"project","writes":["TeamState.lives"],"required":["TeamState"],"lookups":["GameState"],"assets":["Tuning_waves"]},{"name":"spatial.arena.cells","phase":"spatial","module":"engine","reads":["Transform.pos"],"writes":["SpatialCell_arena.cell"],"required":["Transform","SpatialCell_arena"],"without":["Inactive"]}],"pats":[{"n":"engine","d":"","c":["Viewport|Linear1|","EngineStats|Linear1|","ClockControl|Linear1|"]},{"n":"camera","d":"","c":["Camera|Linear1|"]},{"n":"devices","d":"","c":["InputDevices|Linear1|"]},{"n":"players","d":"","c":["PlayerSlots|Linear1|","TeamSlots|Linear1|","SlotPolicy|Linear1|"]},{"n":"ui_icon","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiIcon|Linear1|"]},{"n":"ui_image","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiImage|Linear1|"]},{"n":"ui_label","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","UiText|Linear1|"]},{"n":"ui_node","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|"]},{"n":"ui_panel","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|"]},{"n":"ui_text","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiText|Linear1|"]},{"n":"bullet","d":"arena","c":["Transform|Linear1|","Renderable|Linear1|","Velocity|Linear1|","Body|Linear1|","Lifetime|Linear1|","Owner|Linear1|","SpatialCell_arena|Linear1|","Inactive|Linear1|opt"]},{"n":"dot","d":"","c":["Transform|Linear1|","Renderable|Linear1|","GridPoint|Linear1|"]},{"n":"enemy","d":"arena","c":["Transform|Linear1|","Renderable|Linear1|","Velocity|Linear1|","Body|Linear1|","Enemy|Linear1|","Health|Linear1|","SpatialCell_arena|Linear1|"]},{"n":"game","d":"","c":["GameState|Linear1|"]},{"n":"hp_bar","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","UiWorld|Linear1|"]},{"n":"hp_fill","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","BarOf|Linear1|"]},{"n":"hp_text","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiText|Linear1|","BarOf|Linear1|"]},{"n":"hud_icon","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiIcon|Linear1|","Hud|Linear1|"]},{"n":"hud_panel","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","Hud|Linear1|"]},{"n":"hud_text","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiText|Linear1|","Hud|Linear1|"]},{"n":"player","d":"","c":["Player|Linear1|","PlayerInput|Linear1|","PlayerState|Linear1|"]},{"n":"ship","d":"arena","c":["Transform|Linear1|","Renderable|Linear1|","Velocity|Linear1|","Body|Linear1|","Ship|Linear1|","Controlled|Linear1|","SpatialCell_arena|Linear1|"]},{"n":"shock","d":"arena","c":["Transform|Linear1|","Body|Linear1|","Lifetime|Linear1|","Renderable|Linear1|","Procedural|Linear1|","SpatialCell_arena|Linear1|","Inactive|Linear1|opt"]},{"n":"spark","d":"","c":["Transform|Linear1|","Renderable|Linear1|","Velocity|Linear1|","Lifetime|Linear1|","Fade|Linear1|","Inactive|Linear1|opt"]},{"n":"team","d":"","c":["TeamState|Linear1|","Team|Linear1|"]},{"n":"wall","d":"","c":["Transform|Linear1|","Renderable|Linear1|"]}],"counts":{"components":43,"commands":6,"assets":28,"patterns":26},"kernels":["mesh_box","mesh_sphere","mesh_capsule","mesh_plane","mesh_convex","mesh_rounded_box","mesh_lathe","mesh_outline","mesh_ribbon","mesh_triangulate","mesh_extrude","meshlet_build"]},{"p":"towers","mods":[{"n":"core","r":[],"ph":[],"k":[],"o":[]},{"n":"render","r":["core"],"ph":[],"k":["kernels/mesh.slang"],"o":[]},{"n":"input","r":["core"],"ph":[],"k":[],"o":[]},{"n":"gameplay","r":["core","input"],"ph":["player_scan:First","players:After(\"player_scan\")","lifetime:Last"],"k":[],"o":["input","pools"]},{"n":"ui","r":["render","gameplay"],"ph":["ui:Before(\"lifetime\")"],"k":[],"o":["cpu_layout"]},{"n":"nav","r":["core"],"ph":["nav_plan:First","nav_steer:After(\"nav_plan\")","nav_crowd:After(\"nav_steer\")"],"k":["jobs/nav_kernels.slang"],"o":[]}],"phases":[{"name":"player_scan","repeat":1,"clock":"game","levels":[["player_scan"]]},{"name":"players","repeat":1,"clock":"game","levels":[["player_table"]]},{"name":"spawn","repeat":1,"clock":"game","levels":[["director"]]},{"name":"nav_plan","repeat":1,"clock":"game","levels":[["nav_plan"]]},{"name":"nav_steer","repeat":1,"clock":"game","levels":[["nav_steer"]]},{"name":"nav_crowd","repeat":1,"clock":"game","levels":[["nav_crowd"]]},{"name":"move","repeat":1,"clock":"game","levels":[["enemy_move"]]},{"name":"collide","repeat":1,"clock":"game","levels":[["enemy_push"]]},{"name":"towers","repeat":1,"clock":"game","levels":[["tower_fire"]]},{"name":"resolve","repeat":1,"clock":"game","levels":[["enemy_hit","enemy_status"]]},{"name":"hud","repeat":1,"clock":"game","levels":[["tally","attach_bars","bar_fill","bar_text","camera_fix"],["plan_rate"],["hud_text"]]},{"name":"ui","repeat":1,"clock":"game","levels":[]},{"name":"lifetime","repeat":1,"clock":"game","levels":[["lifetime_tick"]]}],"sync":["relation_policy"],"spatial":["spatial.field.cells"],"gpu":["ui_layout@ui"],"jobs":[{"name":"lifetime_tick","phase":"lifetime","module":"gameplay","writes":["Lifetime.t"],"required":["Lifetime"],"world":true},{"name":"player_scan","phase":"player_scan","module":"gameplay","reads":["Player.slot"],"required":["Player"],"lookups":["PlayerSlots"],"buffers":["SlotOf"]},{"name":"player_table","phase":"players","module":"gameplay","writes":["PlayerSlots.p0","PlayerSlots.p1","PlayerSlots.p2","PlayerSlots.p3","PlayerSlots.p4","PlayerSlots.p5","PlayerSlots.p6","PlayerSlots.p7","PlayerSlots.mask"],"required":["PlayerSlots"],"queue":"SlotOf"},{"name":"relation_policy","phase":"sync","module":"gameplay","queue":"Orphaned","world":true,"assets":["RelationPolicy"]},{"name":"nav_plan","phase":"nav_plan","module":"nav","reads":["Transform.pos"],"writes":["NavAgent.goal","NavAgent.speed","NavAgent.radius","NavAgent.weight","NavAgent.interval","NavAgent.replan","NavAgent.stuck","NavAgent.last","NavAgent.desired","NavAgent.status","NavAgent.plans","NavAgent.mesh","NavPath.n","NavPath.i","NavPath.complete","NavPath.pts"],"required":["NavAgent","NavPath","Transform"],"lookups":["NavCrowd"],"assets":["NavMesh","NavPoly","NavLink","NavCell"]},{"name":"nav_steer","phase":"nav_steer","module":"nav","reads":["Transform.pos"],"writes":["NavAgent.goal","NavAgent.speed","NavAgent.radius","NavAgent.weight","NavAgent.interval","NavAgent.replan","NavAgent.stuck","NavAgent.last","NavAgent.desired","NavAgent.status","NavAgent.plans","NavAgent.mesh","NavPath.n","NavPath.i","NavPath.complete","NavPath.pts"],"required":["NavAgent","NavPath","Transform"],"buffers":["CrowdMark"],"assets":["NavMesh","NavPoly","NavCell"]},{"name":"nav_crowd","phase":"nav_crowd","module":"nav","writes":["NavCrowd.mass"],"required":["NavCrowd"],"queue":"CrowdMark"},{"name":"director","phase":"spawn","module":"project","reads":["GameState.kills","GameState.leaks"],"writes":["GameState.wave","GameState.time","GameState.acc","GameState.seq","GameState.spawned"],"required":["GameState"],"world":true,"assets":["Tuning_level","Tuning_waves"]},{"name":"enemy_move","phase":"move","module":"project","reads":["NavAgent.desired","Enemy.speed","Enemy.color"],"writes":["Transform.pos","Transform.rot","Velocity.v","NavAgent.speed","NavAgent.weight","Enemy.frozen","Body.mass","Renderable.color"],"required":["Transform","Velocity","NavAgent","Enemy","Body","Renderable"]},{"name":"enemy_push","phase":"collide","module":"project","reads":["Body.radius","Body.mass"],"writes":["Transform.pos"],"required":["Transform","Body","Enemy"],"assets":["NavMesh","NavCell","Tuning_level"],"regions":["field"]},{"name":"tower_fire","phase":"towers","module":"project","reads":["Transform.pos","Tower.kind"],"writes":["Tower.cooldown","Tower.glow","Renderable.color"],"required":["Transform","Tower","Renderable"],"lookups":["Body","Enemy"],"buffers":["Hit"],"assets":["Tuning_tower"],"regions":["field"]},{"name":"enemy_hit","phase":"resolve","module":"project","writes":["Health.hp","Enemy.frozen"],"required":["Health","Enemy"],"lookups":["GameState"],"buffers":["Tally"],"queue":"Hit","world":true},{"name":"enemy_status","phase":"resolve","module":"project","reads":["NavAgent.plans","NavAgent.status"],"writes":["Enemy.plans_seen"],"required":["Enemy","NavAgent"],"lookups":["GameState"],"buffers":["Tally"],"world":true},{"name":"tally","phase":"hud","module":"project","writes":["GameState.kills","GameState.leaks","GameState.plans"],"required":["GameState"],"queue":"Tally"},{"name":"plan_rate","phase":"hud","module":"project","reads":["GameState.plans"],"writes":["GameState.plans_last","GameState.rate_t","GameState.plan_rate"],"required":["GameState"],"after":["tally"]},{"name":"attach_bars","phase":"hud","module":"project","reads":["Health.bar"],"required":["Health","Enemy"],"world":true,"assets":["Tuning_hud"]},{"name":"bar_fill","phase":"hud","module":"project","reads":["BarOf.enemy","UiRect.offset_max","UiStyle.color"],"required":["BarOf","UiRect","UiStyle"],"lookups":["Health","Enemy"],"world":true},{"name":"bar_text","phase":"hud","module":"project","reads":["BarOf.enemy","UiText.font","UiText.size","UiText.color","UiText.align","UiText.wrap","UiText.outline","UiText.outline_color","UiText.glow","UiText.glow_color","UiText.len","UiText.c0","UiText.c1","UiText.c2","UiText.c3"],"required":["BarOf","UiText"],"lookups":["Health"],"world":true},{"name":"hud_text","phase":"hud","module":"project","reads":["Hud.kind","UiText.font","UiText.size","UiText.color","UiText.align","UiText.wrap","UiText.outline","UiText.outline_color","UiText.glow","UiText.glow_color","UiText.len","UiText.c0","UiText.c1","UiText.c2","UiText.c3"],"required":["Hud","UiText"],"after":["plan_rate"],"lookups":["GameState","EngineStats"],"world":true},{"name":"camera_fix","phase":"hud","module":"project","writes":["Camera.eye","Camera.target"],"required":["Camera"]},{"name":"spatial.field.cells","phase":"spatial","module":"engine","reads":["Transform.pos"],"writes":["SpatialCell_field.cell"],"required":["Transform","SpatialCell_field"]}],"pats":[{"n":"engine","d":"","c":["Viewport|Linear1|","EngineStats|Linear1|","ClockControl|Linear1|"]},{"n":"camera","d":"","c":["Camera|Linear1|"]},{"n":"devices","d":"","c":["InputDevices|Linear1|"]},{"n":"players","d":"","c":["PlayerSlots|Linear1|","TeamSlots|Linear1|","SlotPolicy|Linear1|"]},{"n":"ui_icon","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiIcon|Linear1|"]},{"n":"ui_image","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiImage|Linear1|"]},{"n":"ui_label","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","UiText|Linear1|"]},{"n":"ui_node","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|"]},{"n":"ui_panel","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|"]},{"n":"ui_text","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiText|Linear1|"]},{"n":"nav_crowd","d":"","c":["NavCrowd|Linear1|"]},{"n":"enemy","d":"field","c":["Transform|Linear1|","Renderable|Linear1|","Procedural|Linear1|","Velocity|Linear1|","Body|Linear1|","Enemy|Linear1|","Health|Linear1|","NavAgent|Linear1|","NavPath|Linear1|","SpatialCell_field|Linear1|"]},{"n":"game","d":"","c":["GameState|Linear1|"]},{"n":"hp_bar","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","UiWorld|Linear1|"]},{"n":"hp_fill","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiStyle|Linear1|","BarOf|Linear1|"]},{"n":"hp_text","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiText|Linear1|","BarOf|Linear1|"]},{"n":"hud_text","d":"","c":["UiRect|Linear1|","UiNode|Linear1|","UiLayout|Linear1|","UiChildren|LookupN|","UiStack|Linear1|","UiText|Linear1|","Hud|Linear1|"]},{"n":"tile","d":"","c":["Transform|Linear1|","Renderable|Linear1|","Procedural|Linear1|"]},{"n":"tower","d":"","c":["Transform|Linear1|","Renderable|Linear1|","Procedural|Linear1|","Tower|Linear1|"]}],"counts":{"components":40,"commands":6,"assets":30,"patterns":19},"kernels":["mesh_box","mesh_sphere","mesh_capsule","mesh_plane","mesh_convex","mesh_rounded_box","mesh_lathe","mesh_outline","mesh_ribbon","mesh_triangulate","mesh_extrude","meshlet_build","nav_build","nav_find_path"]},{"p":"physics_demo","mods":[{"n":"core","r":[],"ph":[],"k":[],"o":[]},{"n":"physics","r":["core"],"ph":["body_setup:First","broad:After(\"body_setup\")","pairs:After(\"broad\")","narrow:After(\"pairs\")","substep:After(\"narrow\")","finish:After(\"substep\")","islands:After(\"finish\")","sleep:After(\"islands\")"],"k":["jobs/hull.slang"],"o":[]},{"n":"render","r":["core"],"ph":[],"k":["kernels/mesh.slang"],"o":[]},{"n":"physics_stack","r":["physics","render"],"ph":["probe:Last"],"k":[],"o":[]}],"phases":[{"name":"body_setup","repeat":1,"clock":"game","levels":[["collider_setup","mass_setup"],["hull_mass_setup"]]},{"name":"broad","repeat":1,"clock":"world","levels":[["find_pairs"]]},{"name":"pairs","repeat":1,"clock":"world","levels":[["new_contacts"]]},{"name":"narrow","repeat":1,"clock":"world","levels":[["narrow","joint_prepare"]]},{"name":"substep","repeat":4,"clock":"world","levels":[["integrate_velocities"],["joint_warm_start"],["warm_start"],["joint_solve"],["solve"],["integrate_positions"],["joint_relax"],["relax"]]},{"name":"finish","repeat":1,"clock":"world","levels":[["restitution"],["finalize"],["rest_timers"]]},{"name":"islands","repeat":8,"clock":"world","levels":[["propagate"],["propagate_joints"]]},{"name":"sleep","repeat":1,"clock":"world","levels":[["kinematic_settle","fall_asleep"]]},{"name":"camera","repeat":1,"clock":"game","levels":[["orbit"]]},{"name":"probe","repeat":1,"clock":"game","levels":[["probe"],["walk"]]}],"sync":[],"spatial":["spatial.physics.cells","spatial.static.cells"],"gpu":[],"jobs":[{"name":"collider_setup","phase":"body_setup","module":"physics","reads":["Collider.shape","Collider.extent"],"writes":["Collider.radius"],"required":["Collider"]},{"name":"mass_setup","phase":"body_setup","module":"physics","reads":["Collider.shape","Collider.extent","Collider.density","Transform.rot"],"writes":["Mass.inv_mass","Mass.inv_inertia","Mass.inv_inertia_world"],"required":["Collider","Transform","Mass"],"without":["Kinematic"]},{"name":"hull_mass_setup","phase":"body_setup","module":"physics","reads":["Collider.shape","Collider.density","Hull.volume","Hull.inertia","Transform.rot"],"writes":["Mass.inv_mass","Mass.inv_inertia","Mass.inv_inertia_world"],"required":["Collider","Hull","Transform","Mass"],"without":["Kinematic"],"after":["mass_setup"]},{"name":"find_pairs","phase":"broad","module":"physics","reads":["Transform.pos","Transform.rot","Collider.shape","Collider.extent","Collider.radius","Collider.group"],"required":["Transform","Collider"],"without":["Sleeping"],"lookups":["Body","Rest","Mass","PhysicsWorld"],"buffers":["Pair"],"regions":["physics"]},{"name":"new_contacts","phase":"pairs","module":"physics","reads":["Contacts.other","Contacts.contact","JointEdges.other"],"required":["Contacts","JointEdges"],"lookups":["ContactPair"],"queue":"Pair","world":true},{"name":"narrow","phase":"narrow","module":"physics","reads":["ContactPair.a","ContactPair.b"],"writes":["ContactPair.fresh","Manifold.k0","Manifold.k1","Manifold.k2","Manifold.k3","Manifold.k4","Manifold.state","Manifold.local_a","Manifold.restitution"],"required":["ContactPair","Manifold"],"lookups":["Transform","Collider","Mass","Body","Rest","Hull"],"world":true,"assets":["HullPoint"]},{"name":"integrate_velocities","phase":"substep","module":"physics","reads":["Mass.inv_mass","Mass.inv_inertia","Mass.inv_inertia_world","Mass.gravity_scale","Mass.damping"],"writes":["Body.state"],"required":["Body","Mass"],"without":["Sleeping"],"lookups":["PhysicsWorld"]},{"name":"warm_start","phase":"substep","module":"physics","reads":["ContactPair.a","Manifold.k0","Manifold.k1","Manifold.k2","Manifold.k3","Manifold.k4","Manifold.state"],"required":["ContactPair","Manifold"],"without":["Dormant"],"after":["joint_warm_start"],"rwlookups":["Body"]},{"name":"solve","phase":"substep","module":"physics","reads":["ContactPair.a","Manifold.k0","Manifold.k1","Manifold.k2","Manifold.k3","Manifold.k4"],"writes":["Manifold.state"],"required":["ContactPair","Manifold"],"without":["Dormant"],"after":["joint_solve"],"rwlookups":["Body"]},{"name":"integrate_positions","phase":"substep","module":"physics","writes":["Body.state"],"required":["Body"],"without":["Sleeping"],"after":["solve"]},{"name":"relax","phase":"substep","module":"physics","reads":["ContactPair.a","Manifold.k0","Manifold.k1","Manifold.k2","Manifold.k3","Manifold.k4"],"writes":["Manifold.state"],"required":["ContactPair","Manifold"],"without":["Dormant"],"after":["joint_relax"],"rwlookups":["Body"]},{"name":"restitution","phase":"finish","module":"physics","reads":["ContactPair.a","Manifold.k0","Manifold.k1","Manifold.k2","Manifold.k3","Manifold.k4","Manifold.restitution"],"writes":["Manifold.state"],"required":["ContactPair","Manifold"],"without":["Dormant"],"rwlookups":["Body"]},{"name":"finalize","phase":"finish","module":"physics","reads":["Collider.shape","Collider.extent","Collider.radius"],"writes":["Body.state","Transform.pos","Transform.rot","Mass.inv_mass","Mass.inv_inertia","Mass.inv_inertia_world","Mass.gravity_scale","Mass.damping"],"required":["Body","Transform","Mass","Collider"],"without":["Sleeping"],"after":["restitution"],"lookups":["Hull","PhysicsWorld"],"assets":["HullPoint"],"regions":["static"]},{"name":"rest_timers","phase":"finish","module":"physics","reads":["Body.state","Collider.radius"],"writes":["Rest.timer","Rest.island","Rest.asleep"],"required":["Body","Collider","Rest"],"without":["Sleeping"],"after":["finalize"]},{"name":"propagate","phase":"islands","module":"physics","reads":["ContactPair.a","ContactPair.b","Manifold.k0","Manifold.k2"],"required":["ContactPair","Manifold"],"without":["Dormant"],"rwlookups":["Rest"]},{"name":"kinematic_settle","phase":"sleep","module":"physics","writes":["Body.state"],"required":["Body","Kinematic"]},{"name":"fall_asleep","phase":"sleep","module":"physics","writes":["Rest.timer","Rest.island","Rest.asleep","Body.state"],"required":["Rest","Body"],"without":["Sleeping","Kinematic"],"world":true},{"name":"joint_prepare","phase":"narrow","module":"physics","reads":["JointPair.a","JointPair.b","Joint.kind","Joint.flags","Joint.frame_a_pos","Joint.frame_a_rot","Joint.frame_b_pos","Joint.frame_b_rot","Joint.lower","Joint.upper","Joint.cone","Joint.motor_speed","Joint.max_motor","Joint.hertz","Joint.damping","Joint.target","Joint.rest_length","Joint.min_length","Joint.max_length","Joint.steer_angle","Joint.steer_hertz","Joint.steer_damping","Joint.max_steer","Joint.steer_lower","Joint.steer_upper"],"writes":["JointSolve.inactive","JointSolve.ref_a","JointSolve.ref_b","JointSolve.inv_mass_a","JointSolve.inv_mass_b","JointSolve.inv_ia","JointSolve.inv_ib","JointSolve.fa_p","JointSolve.fa_q","JointSolve.fb_p","JointSolve.fb_q","JointSolve.delta_center","JointSolve.axis","JointSolve.axial_mass","JointSolve.perp_x","JointSolve.perp_y","JointSolve.twist_jac","JointSolve.twist_mass","JointSolve.rot_mass","JointSolve.linear_impulse","JointSolve.perp_impulse","JointSolve.angular_impulse","JointSolve.spring_impulse","JointSolve.motor_impulse","JointSolve.lower_impulse","JointSolve.upper_impulse","JointSolve.swing_impulse","JointSolve.line_impulse","JointSolve.steer_impulse"],"required":["JointPair","Joint","JointSolve"],"lookups":["Transform","Mass","Body","Rest"],"world":true},{"name":"joint_warm_start","phase":"substep","module":"physics","reads":["JointPair.a","Joint.kind","Joint.flags","Joint.frame_a_pos","Joint.frame_a_rot","Joint.frame_b_pos","Joint.frame_b_rot","Joint.lower","Joint.upper","Joint.cone","Joint.motor_speed","Joint.max_motor","Joint.hertz","Joint.damping","Joint.target","Joint.rest_length","Joint.min_length","Joint.max_length","Joint.steer_angle","Joint.steer_hertz","Joint.steer_damping","Joint.max_steer","Joint.steer_lower","Joint.steer_upper","JointSolve.inactive","JointSolve.ref_a","JointSolve.ref_b","JointSolve.inv_mass_a","JointSolve.inv_mass_b","JointSolve.inv_ia","JointSolve.inv_ib","JointSolve.fa_p","JointSolve.fa_q","JointSolve.fb_p","JointSolve.fb_q","JointSolve.delta_center","JointSolve.axis","JointSolve.axial_mass","JointSolve.perp_x","JointSolve.perp_y","JointSolve.twist_jac","JointSolve.twist_mass","JointSolve.rot_mass","JointSolve.linear_impulse","JointSolve.perp_impulse","JointSolve.angular_impulse","JointSolve.spring_impulse","JointSolve.motor_impulse","JointSolve.lower_impulse","JointSolve.upper_impulse","JointSolve.swing_impulse","JointSolve.line_impulse","JointSolve.steer_impulse"],"required":["JointPair","Joint","JointSolve"],"after":["integrate_velocities"],"rwlookups":["Body"]},{"name":"joint_solve","phase":"substep","module":"physics","reads":["JointPair.a","Joint.kind","Joint.flags","Joint.frame_a_pos","Joint.frame_a_rot","Joint.frame_b_pos","Joint.frame_b_rot","Joint.lower","Joint.upper","Joint.cone","Joint.motor_speed","Joint.max_motor","Joint.hertz","Joint.damping","Joint.target","Joint.rest_length","Joint.min_length","Joint.max_length","Joint.steer_angle","Joint.steer_hertz","Joint.steer_damping","Joint.max_steer","Joint.steer_lower","Joint.steer_upper"],"writes":["JointSolve.inactive","JointSolve.ref_a","JointSolve.ref_b","JointSolve.inv_mass_a","JointSolve.inv_mass_b","JointSolve.inv_ia","JointSolve.inv_ib","JointSolve.fa_p","JointSolve.fa_q","JointSolve.fb_p","JointSolve.fb_q","JointSolve.delta_center","JointSolve.axis","JointSolve.axial_mass","JointSolve.perp_x","JointSolve.perp_y","JointSolve.twist_jac","JointSolve.twist_mass","JointSolve.rot_mass","JointSolve.linear_impulse","JointSolve.perp_impulse","JointSolve.angular_impulse","JointSolve.spring_impulse","JointSolve.motor_impulse","JointSolve.lower_impulse","JointSolve.upper_impulse","JointSolve.swing_impulse","JointSolve.line_impulse","JointSolve.steer_impulse"],"required":["JointPair","Joint","JointSolve"],"after":["warm_start"],"rwlookups":["Body"]},{"name":"joint_relax","phase":"substep","module":"physics","reads":["JointPair.a","Joint.kind","Joint.flags","Joint.frame_a_pos","Joint.frame_a_rot","Joint.frame_b_pos","Joint.frame_b_rot","Joint.lower","Joint.upper","Joint.cone","Joint.motor_speed","Joint.max_motor","Joint.hertz","Joint.damping","Joint.target","Joint.rest_length","Joint.min_length","Joint.max_length","Joint.steer_angle","Joint.steer_hertz","Joint.steer_damping","Joint.max_steer","Joint.steer_lower","Joint.steer_upper"],"writes":["JointSolve.inactive","JointSolve.ref_a","JointSolve.ref_b","JointSolve.inv_mass_a","JointSolve.inv_mass_b","JointSolve.inv_ia","JointSolve.inv_ib","JointSolve.fa_p","JointSolve.fa_q","JointSolve.fb_p","JointSolve.fb_q","JointSolve.delta_center","JointSolve.axis","JointSolve.axial_mass","JointSolve.perp_x","JointSolve.perp_y","JointSolve.twist_jac","JointSolve.twist_mass","JointSolve.rot_mass","JointSolve.linear_impulse","JointSolve.perp_impulse","JointSolve.angular_impulse","JointSolve.spring_impulse","JointSolve.motor_impulse","JointSolve.lower_impulse","JointSolve.upper_impulse","JointSolve.swing_impulse","JointSolve.line_impulse","JointSolve.steer_impulse"],"required":["JointPair","Joint","JointSolve"],"after":["integrate_positions"],"rwlookups":["Body"]},{"name":"propagate_joints","phase":"islands","module":"physics","reads":["JointPair.a","JointPair.b"],"required":["JointPair"],"after":["propagate"],"rwlookups":["Rest"]},{"name":"probe","phase":"probe","module":"physics_stack","reads":["Transform.pos"],"writes":["Probe.dir","Probe.max_t","Probe.radius","Probe.half_height","Probe.hit_t","Probe.hit_id","Probe.normal"],"required":["Transform","Probe"],"lookups":["Hull","PhysicsWorld"],"assets":["HullPoint"],"regions":["physics","static"]},{"name":"walk","phase":"probe","module":"physics_stack","writes":["Transform.pos","Character.velocity","Character.vertical","Character.grounded","Character.radius","Character.half_height","Character.step"],"required":["Transform","Character"],"after":["probe"],"lookups":["Hull","PhysicsWorld"],"assets":["HullPoint"],"regions":["physics","static"]},{"name":"orbit","phase":"camera","module":"project","writes":["Camera.eye","Camera.target"],"required":["Camera"]},{"name":"spatial.physics.cells","phase":"spatial","module":"engine","reads":["Transform.pos"],"writes":["SpatialCell_physics.cell"],"required":["Transform","SpatialCell_physics"]},{"name":"spatial.static.cells","phase":"spatial","module":"engine","reads":["Transform.pos"],"writes":["SpatialCell_static.cell"],"required":["Transform","SpatialCell_static"]}],"pats":[{"n":"engine","d":"","c":["Viewport|Linear1|","EngineStats|Linear1|","ClockControl|Linear1|"]},{"n":"contact","d":"","c":["ContactPair|Linear1|","Manifold|Linear1|","Dormant|Linear1|opt"]},{"n":"joint","d":"","c":["JointPair|Linear1|","Joint|Linear1|","JointSolve|Linear1|"]},{"n":"physics_world","d":"","c":["PhysicsWorld|Linear1|"]},{"n":"camera","d":"","c":["Camera|Linear1|"]},{"n":"character","d":"","c":["Transform|Linear1|","Renderable|Linear1|","Character|Linear1|"]},{"n":"dynamic","d":"physics","c":["Transform|Linear1|","Renderable|Linear1|","Body|Linear1|","Mass|Linear1|","Collider|Linear1|","Contacts|LookupN|","JointEdges|LookupN|","Rest|Linear1|","SpatialCell_physics|Linear1|","Sleeping|Linear1|opt","Hull|Lookup1|opt"]},{"n":"probe","d":"","c":["Transform|Linear1|","Probe|Linear1|"]},{"n":"static","d":"static","c":["Transform|Linear1|","Renderable|Linear1|","Collider|Linear1|","Contacts|LookupN|","JointEdges|LookupN|","SpatialCell_static|Linear1|","Hull|Lookup1|opt"]}],"counts":{"components":29,"commands":1,"assets":17,"patterns":9},"kernels":["hull_build","mesh_box","mesh_sphere","mesh_capsule","mesh_plane","mesh_convex","mesh_rounded_box","mesh_lathe","mesh_outline","mesh_ribbon","mesh_triangulate","mesh_extrude","meshlet_build"]}];
+const MOD_COLOR={core:'#7b8794',render:'#3d6ea8',input:'#8a6bb0',gameplay:'#2f8f6b',ui:'#c2683a',nav:'#b0458a',physics:'#5a7f2a',physics_stack:'#97a33a',project:'var(--ink)',engine:'#a3acb7'};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $=id=>document.getElementById(id);
+const gw=DATA[0];
+
+// key figures (geowars)
+const cpuJobs=gw.jobs.length,phs=gw.phases.length;
+$('figs').innerHTML=[
+ ['14','crates',''],['7','engine modules',''],[String(phs),'phases in geowars','hot'],[cpuJobs+' + '+gw.gpu.length,'CPU + GPU jobs',''],[String(gw.counts.patterns),'patterns',''],[String(gw.counts.components),'components','']
+].map(([b,s,h])=>`<div class="fig1 ${h}"><b>${esc(b)}</b><span>${esc(s)}</span></div>`).join('');
+
+// pattern drawing (enemy)
+{const p=gw.pats.find(x=>x.n==='enemy');let x=10,h='';
+ for(const c of p.c){const [n,f,o]=c.split('|');const w=Math.max(84,n.length*8.6+18);
+  if(x+w>590){break}
+  h+=`<rect class="box" x="${x}" y="276" width="${w}" height="56" rx="5"/><text class="m" x="${x+9}" y="298">${esc(n)}</text><text class="s" x="${x+9}" y="318">${esc(f)}${o?' · opt':''}</text>`;x+=w+6;}
+ const rest=p.c.length-h.split('<rect').length+1;
+ h+=`<text class="s" x="10" y="360">${p.c.length} components, domain "${esc(p.d||'none')}"${rest>0?`; ${rest} more not drawn`:''}.</text>`;
+ h+=`<text class="s" x="10" y="384">Patterns in geowars: ${gw.pats.length}. Jobs match them by component, never by name.</text>`;
+ $('patdraw').innerHTML=h;}
+
+// module graph
+{const pos={core:[300,350],render:[75,250],input:[225,250],nav:[375,250],physics:[525,250],gameplay:[225,150],ui:[110,45],physics_stack:[480,45]};
+ const mods={};for(const p of DATA)for(const m of p.mods)mods[m.n]=m;
+ let h='';const W=130,H=38;
+ for(const [n,m] of Object.entries(mods)){const [x,y]=pos[n]||[0,0];for(const r of m.r){const [x2,y2]=pos[r];h+=`<path class="ln" d="M${x} ${y+H/2}L${x2} ${y2-H/2-3}" marker-end="url(#ar3)"/>`;}}
+ for(const [n] of Object.entries(mods)){const [x,y]=pos[n];h+=`<rect class="box" x="${x-W/2}" y="${y-H/2}" width="${W}" height="${H}" rx="6"/><circle cx="${x-W/2+14}" cy="${y}" r="5" fill="${MOD_COLOR[n]}"/><text class="m" x="${x-W/2+26}" y="${y+5}">${esc(n)}</text>`;}
+ $('modgraph').innerHTML=h;
+ const rows=Object.values(mods).map(m=>{const jobs=new Set();for(const p of DATA)for(const j of p.jobs)if(j.module===m.n)jobs.add(j.name);
+  return `<tr><td data-l="Module"><span class="dot" style="background:${MOD_COLOR[m.n]}"></span> <code>${esc(m.n)}</code></td><td data-l="Requires">${m.r.map(esc).join(', ')||'—'}</td><td data-l="Phases">${m.ph.map(x=>'<code>'+esc(x.replace(':',' · '))+'</code>').join('<br>')||'—'}</td><td data-l="Jobs">${[...jobs].map(esc).join(', ')||'—'}</td><td data-l="Kernels">${m.k.map(esc).join(', ')||'—'}</td><td data-l="Options">${m.o.map(esc).join(', ')||'—'}</td></tr>`});
+ $('modtable').tBodies[0].innerHTML=rows.join('');}
+
+// query parameter table
+$('qtable').innerHTML=[
+ ['[Field("C.f")] T x · [Component("C")] S x','one column (or a whole component) of the slot\'s instance','column read; inout / out: written; C required'],
+ ['[Span("C.f")] Span<T> / RWSpan<T>','all elements of a LinearN, Lookup1 or LookupN field','column, read or written'],
+ ['[With] · [Without]','—','required / excluded components'],
+ ['Lookup<C> · RWLookup<C>','any instance\'s C by handle (RW only in [Colored] jobs)','reads (writes) every field of C'],
+ ['Global<C> · Teams<C> · Players<C> · Pawns','scope singletons through hidden lookups','reads their components'],
+ ['[Parent] Parent<C> · [Children] Children<C>','relation targets through an InstanceRef or list','reads the link and C'],
+ ['Region_<domain>','sphere, box and k-nearest queries on a cell-sorted snapshot','index built before the phase'],
+ ['Asset<T>','read-only blobs by id (tuning, clips, navmesh, meshes)','—'],
+ ['CommandBuffer<E> · [PerSlot(n)]','records commands; keyed ones are delivered','producer: earlier phase than consumers'],
+ ['Commands<E> · Contributions<E>','the commands addressed to this instance','consumer: later phase'],
+ ['WorldCommands · [Spawns(n,k)]','spawn, despawn, add, remove, set, lists, relations','applied at the sync point'],
+ ['[Changed("C.f")]','only pages written since the last run','reads the watched columns'],
+ ['[InstanceId] uint · [Handle] uint64_t · Frame','identity and clock time step','—']
+].map(r=>`<tr><td data-l="Form"><code>${esc(r[0])}</code></td><td data-l="Binds">${esc(r[1])}</td><td data-l="Solver">${esc(r[2])}</td></tr>`).join('');
+
+// command flow drawing (geowars): phases as rows, producers above consumers
+{const phase=j=>gw.jobs.find(x=>x.name===j).phase;const order=gw.phases.map(p=>p.name);
+ const flows=[];for(const j of gw.jobs)for(const b of (j.buffers||[]))for(const c of gw.jobs)if(c.queue===b)flows.push([j.name,b,c.name]);
+ const used=[...new Set(flows.flatMap(f=>[phase(f[0]),phase(f[2])]))].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
+ const top=234,rowH=58,bw=150,bh=28;let h='';const at={};
+ used.forEach((p,i)=>{const y=top+i*rowH;h+=`<text class="t" x="10" y="${y+20}">${esc(p)}</text>`;
+  if(i)h+=`<line x1="10" x2="590" y1="${y-8}" y2="${y-8}" stroke="var(--rule)" stroke-dasharray="3 4"/>`;
+  const js=[...new Set(flows.flatMap(f=>[f[0],f[2]]).filter(n=>phase(n)===p))];
+  js.forEach((n,k)=>{const x=120+k*(bw+80);at[n]=[x,y];h+=`<rect class="box2" x="${x}" y="${y}" width="${bw}" height="${bh}" rx="4"/><text class="m" x="${x+8}" y="${y+20}">${esc(n)}</text>`;});});
+ h+=`<text class="s" x="590" y="${top-12}" text-anchor="end">dashed: a sync point</text>`;
+ flows.forEach(([a,c,b],i)=>{const [x1,y1]=at[a],[x2,y2]=at[b];const sx=x1+bw-30+(i%3)*8,sy=y1+bh,ex=x2+30+(i%3)*8,ey=y2;
+  h+=`<path class="hl" d="M${sx} ${sy}C${sx} ${sy+34} ${ex} ${ey-34} ${ex} ${ey-3}" marker-end="url(#ar4)" style="color:var(--hotline)"/>`;
+  h+=`<text class="s" x="${sx+6}" y="${sy+14}">${esc(c)}</text>`;});
+ $('cmdflow').innerHTML=h;}
+
+// kernel drawing
+{let m='';for(let i=0;i<8;i++)m+=`<rect x="${24+(i%4)*36}" y="${58+Math.floor(i/4)*40}" width="30" height="32" rx="3" fill="var(--bg)" stroke="var(--rule)"/>`;
+ $('mag').innerHTML=m;let c='';for(let i=0;i<3;i++)c+=`<rect class="hotbox" x="${348+i*76}" y="36" width="64" height="34" rx="3"/><text class="m onhot" x="${358+i*76}" y="58">64K</text>${i<2?`<path class="ln" d="M${412+i*76} 53H${422+i*76}"/>`:''}`;
+ $('chain').innerHTML=c;
+ const ks=[...new Set(DATA.flatMap(p=>p.kernels))];
+ $('kernlist').innerHTML='Kernels built today: '+ks.map(k=>'<code>'+esc(k)+'</code>').join(', ')+', plus <code>nav_build</code> and <code>nav_find_path</code> in the nav module.';}
+
+// crates
+$('cratetable').tBodies[0].innerHTML=[
+ ['se-fabric','arena, buddy blocks, schema, streams, id pools, LF1/LFN/LK1/LKN, assets, migration, snapshots','—'],
+ ['se-schema','RON config, modules, schema compile, gameplay tables, migration plans','—'],
+ ['se-slang','reflection, schema.slang, codegen, slang-llvm compile, kernel runner','fabric.slang (Lookup, Region, Asset, commands, animation), kernel.slang'],
+ ['se-exec','executor, plan solver, worker pool, runtime, sync points, clocks','core module: core_lib.slang'],
+ ['se-host','project loading, hot reload, file watcher, background builds','—'],
+ ['se-game','tuning, templates, prefabs, scopes, startup spawns','gameplay module: players, input, relations, pools'],
+ ['se-input','keyboard, mouse, pads into InputDevices','input module (schema)'],
+ ['se-render','Vulkan, fabric mirror, culling, meshlet draw, UI pass','render module, mesh kernels, render/proc/ui shaders'],
+ ['se-ui','screens from ui/*.ron, text, atlases into the fabric','ui module: layout jobs, ui_lib.slang'],
+ ['se-font','FreeType + msdfgen bindings, atlas cache','—'],
+ ['se-nav','map to cost grid, store navmesh blobs, crowd entities','nav module: plan, steer, crowd; nav_build, nav_find_path'],
+ ['se-physics','body fields, joints, ragdoll and vehicle setup','physics module: solver jobs, physics_lib, hull_build'],
+ ['se-import','Assimp binding, models into assets','—'],
+ ['se-app','the app shell: open, frame loop, CLI, module hosts','examples: geowars, towers']
+].map(r=>`<tr><td data-l="Crate"><code>${r[0]}</code></td><td data-l="Rust">${esc(r[1])}</td><td data-l="Slang">${esc(r[2])}</td></tr>`).join('');
+
+// run graph
+let cur=0,sel=null;
+const tabs=$('tabs');
+tabs.innerHTML=DATA.map((p,i)=>`<button type="button" id="tab-${i}" aria-pressed="${i===0}">${esc(p.p)}</button>`).join('');
+tabs.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;cur=+b.id.split('-')[1];sel=null;for(const x of tabs.children)x.setAttribute('aria-pressed',x===b);render();});
+function rel(p,j){const r=new Set();const J=p.jobs;
+ for(const a of (j.after||[]))r.add(a);
+ for(const x of J)if((x.after||[]).includes(j.name))r.add(x.name);
+ for(const b of (j.buffers||[]))for(const x of J)if(x.queue===b)r.add(x.name);
+ if(j.queue)for(const x of J)if((x.buffers||[]).includes(j.queue))r.add(x.name);
+ return r;}
+function render(){
+ const p=DATA[cur];const J={};for(const j of p.jobs)J[j.name]=j;
+ const mods=[...new Set(p.jobs.map(j=>j.module))];
+ $('modlegend').innerHTML=mods.map(m=>`<span><i class="dot" style="background:${MOD_COLOR[m]||'#999'}"></i>${esc(m)}</span>`).join('')+`<span class="note">${p.jobs.length} CPU jobs · ${p.phases.length} phases</span>`;
+ const S=sel&&J[sel]?J[sel]:null;const R=S?rel(p,S):new Set();
+ const cmdIn={};for(const j of p.jobs)if(j.queue)cmdIn[j.queue]=(cmdIn[j.queue]||[]).concat(j.name);
+ let h='';
+ for(const ph of p.phases){
+  const levels=ph.levels;
+  h+=`<div class="phase"><div class="ph-h"><b>${esc(ph.name)}</b><span class="tag ${ph.clock!=='game'?'w':''}">clock ${esc(ph.clock)}</span>${ph.repeat>1?`<span class="tag w">× ${ph.repeat} per frame</span>`:''}${levels.length===0?'<span class="tag">GPU only</span>':''}</div><div class="levels">`;
+  levels.forEach((l,i)=>{if(i)h+=`<span class="arrow" aria-hidden="true">→</span>`;h+=`<div class="lvl"><small>level ${i}</small>`+l.map(n=>{const j=J[n];const c=['chip'];if(S&&n===S.name)c.push('on');else if(R.has(n))c.push('rel');return `<button type="button" class="${c.join(' ')}" data-j="${esc(n)}"><span class="dot" style="background:${MOD_COLOR[j?j.module:'engine']||'#999'}"></span>${esc(n)}</button>`}).join('')+`</div>`;});
+  h+=`</div></div>`;
+  const out=[];for(const l of levels)for(const n of l){const j=J[n];if(!j)continue;for(const b of (j.buffers||[]))if(!out.includes(b))out.push(b);}
+  const world=levels.flat().filter(n=>J[n]&&J[n].world);
+  h+=`<div class="sync"><span>sync point</span>${out.map(c=>{const to=(cmdIn[c]||[]).map(n=>J[n].phase);const hit=S&&((S.buffers||[]).includes(c)||S.queue===c);return `<span class="cmd ${hit?'rel':''}">${esc(c)} → ${esc([...new Set(to)].join(', ')||'?')}</span>`}).join('')}${world.length?`<span>structural commands from ${world.length} job${world.length>1?'s':''}</span>`:''}</div>`;
+ }
+ h+=`<div class="extra"><span>run inside sync points: ${p.sync.map(esc).join(', ')||'none'}</span><span>spatial cell jobs: ${p.spatial.map(esc).join(', ')||'none'}</span><span>GPU jobs: ${p.gpu.map(esc).join(', ')||'none'}</span></div>`;
+ $('graph').innerHTML=h;
+ const d=$('detail');
+ if(!S){d.innerHTML=`<h3>Select a job</h3><p class="note">Pick any job in the graph. Phases show their clock and repeats; each sync point lists the commands that cross it and where they go.</p><p class="note">${esc(p.p)}: ${p.mods.map(m=>m.n).map(esc).join(' · ')}.</p>`;return;}
+ const row=(k,v)=>v&&v.length?`<dt>${k}</dt><dd>${(Array.isArray(v)?v:[v]).map(esc).join(', ')}</dd>`:'';
+ const waits=(S.after||[]).map(a=>{const A=J[a];const shared=A?(A.writes||[]).concat(A.reads||[]).filter(c=>(S.writes||[]).includes(c)||((A.writes||[]).includes(c)&&(S.reads||[]).includes(c))):[];return a+(shared.length?' ('+shared.join(', ')+')':'')});
+ const feeds=[];for(const b of (S.buffers||[]))for(const x of p.jobs)if(x.queue===b)feeds.push(b+' → '+x.name+' in '+x.phase);
+ const from=S.queue?p.jobs.filter(x=>(x.buffers||[]).includes(S.queue)).map(x=>S.queue+' ← '+x.name+' in '+x.phase):[];
+ d.innerHTML=`<h3>${esc(S.name)}</h3><p class="note">phase ${esc(S.phase)} · module ${esc(S.module)}</p><dl>${row('requires',S.required)}${row('without',S.without)}${row('reads',S.reads)}${row('writes',S.writes)}${row('lookups',(S.lookups||[]).concat((S.rwlookups||[]).map(x=>'RW '+x)))}${row('regions',S.regions)}${row('assets',S.assets)}${row('waits for',waits)}${row('sends',feeds)}${row('receives',from)}${S.world?'<dt>structural</dt><dd>WorldCommands → sync point</dd>':''}</dl>`;
+}
+$('graph').addEventListener('click',e=>{const b=e.target.closest('.chip');if(!b)return;sel=b.dataset.j===sel?null:b.dataset.j;render();const n=document.querySelector(`.chip[data-j="${CSS.escape(sel||'')}"]`);if(n)n.focus();});
+render();
+}
+</script>
+</body>
+</html>
